@@ -7,10 +7,14 @@
 #include <Windows.h>
 #include <memory>
 #include <string>
+#include "RuntimeOptions.h"
+#include "../Jobs/JobSystem.h"
+#include "../Resources/ResourceManager.h"
+#include "../Profiling/Benchmark.h"
 
 class Application {
 public:
-    Application();
+    explicit Application(RuntimeOptions options = {});
     ~Application();
     
     bool Initialize(HINSTANCE hInstance, int width = 800, int height = 600);
@@ -21,6 +25,9 @@ public:
     
     RenderAdapter* GetRenderer() const { return m_renderer.get(); }
     World* GetWorld() const { return m_world.get(); }
+    JobSystem* GetJobs() const { return m_jobs.get(); }
+    ResourceManager* GetResources() const { return m_resources.get(); }
+    const RuntimeOptions& GetOptions() const { return m_options; }
     HWND GetWindowHandle() const { return m_hwnd; }
     
     bool IsRunning() const { return m_isRunning; }
@@ -43,4 +50,9 @@ private:
     std::unique_ptr<StateManager> m_stateManager;
     std::unique_ptr<World> m_world;
     Timer m_timer;
+    RuntimeOptions m_options;
+    std::unique_ptr<JobSystem> m_jobs;
+    std::unique_ptr<ResourceManager> m_resources;
+    std::unique_ptr<BenchmarkRecorder> m_benchmark;
+    size_t m_frameNumber = 0;
 };

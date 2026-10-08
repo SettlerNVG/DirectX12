@@ -10,6 +10,10 @@
 #include "../Components/Rigidbody.h"
 #include "../Components/Collider.h"
 #include "../Components/Camera.h"
+#include "../Components/Hierarchy.h"
+#include "../Profiling/Profiler.h"
+#include <filesystem>
+#include <cmath>
 #include "../Resources/ResourceCatalog.h"
 #include "../Utils/Logger.h"
 
@@ -33,23 +37,25 @@ EditorState::~EditorState() {
     }
 }
 
-bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer) {
+bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs, ResourceManager* resources, const RuntimeOptions& options) {
     LOG_INFO("Initializing EditorState...");
     
     m_renderer = renderer;
+    m_jobs = jobs; m_resources = resources; m_options = options;
     
     // Создаем ECS мир
     m_world = std::make_unique<World>();
     
     // Создаем системы с правильными конструкторами
     m_physicsSystem = std::make_unique<PhysicsSystem>();
-    m_renderSystem = std::make_unique<RenderSystem>(renderer);
+    m_renderSystem = std::make_unique<RenderSystem>(renderer, jobs, resources);
+    m_renderSystem->SetParallel(!options.baseline);
     m_cameraSystem = std::make_unique<CameraSystem>(renderer, hwnd);
     m_inputManager = &InputManager::GetInstance(); // Singleton
     
     // Инициализируем InputManager
     m_inputManager->Initialize(hwnd);
-    ResourceCatalog::GetInstance().SetProjectRoot(".");
+    ResourceCatalog::GetInstance().Initialize(*jobs, ".");
     ResourceCatalog::GetInstance().Refresh();
     
     // Добавляем системы в мир
@@ -57,6 +63,8 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer) {
     
     // Создаем редактор
     m_editorGUI = std::make_unique<EditorGUI>();
+    m_editorGUI->SetLabServices(jobs, resources, m_renderSystem.get(), options.benchmarkOutput.empty());
+    m_editorGUI->SetDemoActions([this] { QueueDemoResources(); }, [this](size_t count) { CreateBenchmarkScene(count); });
     if (!m_editorGUI->Initialize(hwnd, renderer)) {
         LOG_ERROR("Failed to initialize EditorGUI");
         return false;
@@ -64,6 +72,7 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer) {
     
     // Создаем тестовую сцену
     CreateTestScene();
+    if (options.entities) CreateBenchmarkScene(options.entities);
     
     m_initialized = true;
     LOG_INFO("EditorState initialized successfully");
@@ -95,10 +104,14 @@ void EditorState::OnExit() {
 }
 
 void EditorState::Update(float deltaTime) {
+    ZoneScopedN("Editor.Update");
     if (!m_initialized) return;
     
     // Обновляем ввод
     m_inputManager->Update();
+    ResourceCatalog::GetInstance().Pump();
+    if (m_options.entities && !m_demoQueued && m_frame >= m_options.loadFrame) QueueDemoResources();
+    ++m_frame;
     
     // Обновляем редактор
     m_editorGUI->Update(m_world.get(), deltaTime);
@@ -268,6 +281,7 @@ void EditorState::RenderScene() {
     if (!m_world || !m_renderSystem || !m_renderer) {
         return;
     }
+    m_resources->Pump();
 
     if (m_editorGUI && m_editorGUI->HasViewportRect()) {
         m_renderer->SetViewportRect(
@@ -294,4 +308,58 @@ void EditorState::UpdateCameraAspectFromViewport() {
             break;
         }
     }
+}
+
+double EditorState::GetPrepareMs() const { return m_renderSystem ? m_renderSystem->GetPrepareMs() : 0; }
+void EditorState::CancelBackgroundWork() { if (m_editorGUI) m_editorGUI->CancelBackgroundWork(); }
+double EditorState::GetSnapshotMs() const { return m_renderSystem ? m_renderSystem->GetSnapshotMs() : 0; }
+double EditorState::GetSubmitMs() const { return m_renderSystem ? m_renderSystem->GetSubmitMs() : 0; }
+
+void EditorState::CreateBenchmarkScene(size_t count) {
+    m_world->Clear();
+    m_editorCameraEntity = m_world->CreateEntity();
+    Transform cameraTransform; cameraTransform.position = {0, 35, -70};
+    m_world->AddComponent(m_editorCameraEntity, cameraTransform);
+    Camera camera; camera.yaw = DirectX::XM_PIDIV2; camera.pitch = -0.3f; camera.farPlane = 2000;
+    m_world->AddComponent(m_editorCameraEntity, camera); m_world->AddComponent(m_editorCameraEntity, Tag("Benchmark Camera"));
+    const size_t side = static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(count))));
+    Entity parent = NULL_ENTITY;
+    for (size_t i = 0; i < count; ++i) {
+        const Entity entity = m_world->CreateEntity();
+        Transform transform;
+        transform.position = {static_cast<float>(i % side) * 1.2f - static_cast<float>(side) * 0.6f, 0, static_cast<float>(i / side) * 1.2f};
+        transform.rotation = {0.02f * float(i % 11), 0.1f * float(i % 7), 0};
+        transform.scale = {0.6f, 0.6f, 0.6f};
+        if (i % 16 == 0) parent = entity;
+        else {
+            m_world->AddComponent(entity, Hierarchy(parent));
+            transform.position = {1.2f * static_cast<float>(i % 16), 0.1f * float(i % 3), 0};
+        }
+        m_world->AddComponent(entity, transform);
+        m_world->AddComponent(entity, MeshRenderer(PrimitiveType::Cube, {0.3f + 0.05f * float(i % 9), 0.55f, 0.8f, 1}));
+        m_world->AddComponent(entity, Tag("Benchmark " + std::to_string(i)));
+    }
+    m_editorGUI->ClearSelection();
+}
+
+void EditorState::QueueDemoResources() {
+    namespace fs = std::filesystem;
+    fs::path root = fs::current_path();
+    while (!fs::exists(root / "src/Textures") && root.has_parent_path() && root != root.parent_path()) root = root.parent_path();
+    const std::vector<std::string> modelDirs = {
+        "Chapter 11 Stenciling/StencilDemo", "Chapter 17 Picking/Picking", "Chapter 20 Shadow Mapping/Shadows",
+        "Chapter 21 Ambient Occlusion/Ssao", "Chapter 22 Quaternions/QuatDemo", "Chapter 8 Lighting/LitColumns"};
+    const std::vector<std::string> textures = {"bricks.dds", "WoodCrate01.dds", "grass.dds", "stone.dds", "tile.dds", "water1.dds"};
+    size_t index = 0;
+    for (const auto& dir : modelDirs) for (const auto* name : {"skull.txt", "car.txt"}) {
+        const Entity entity = m_world->CreateEntity();
+        Transform transform; transform.position = {static_cast<float>(index % 6) * 5.0f - 12.0f, 3, static_cast<float>(index / 6) * 7.0f - 15.0f};
+        transform.scale = {0.25f, 0.25f, 0.25f};
+        MeshRenderer mesh(PrimitiveType::Cube, {1,1,1,1});
+        mesh.meshAssetPath = (root / "src" / dir / "Models" / name).u8string();
+        mesh.textureAssetPath = (root / "src/Textures" / textures[index % textures.size()]).u8string();
+        m_world->AddComponent(entity, transform); m_world->AddComponent(entity, mesh);
+        m_world->AddComponent(entity, Tag("Streaming " + std::to_string(index++)));
+    }
+    m_demoQueued = true;
 }

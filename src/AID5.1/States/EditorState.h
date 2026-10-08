@@ -3,6 +3,8 @@
 #include "GameState.h"
 #include "../Editor/EditorGUI.h"
 #include <memory>
+#include "../Core/RuntimeOptions.h"
+#include "../Resources/ResourceManager.h"
 
 // Forward declarations
 class World;
@@ -26,7 +28,11 @@ public:
     std::string GetName() const override { return "EditorState"; }
     
     // Инициализация с параметрами приложения
-    bool Initialize(HWND hwnd, RenderAdapter* renderer);
+    bool Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs, ResourceManager* resources, const RuntimeOptions& options);
+    double GetPrepareMs() const;
+    double GetSnapshotMs() const;
+    double GetSubmitMs() const;
+    void CancelBackgroundWork();
     
     // Обработка сообщений Windows для ImGui
     bool HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -39,6 +45,8 @@ private:
     void UpdateSystems(float deltaTime);
     void RenderScene();
     void UpdateCameraAspectFromViewport();
+    void CreateBenchmarkScene(size_t count);
+    void QueueDemoResources();
     
     // ECS компоненты
     std::unique_ptr<World> m_world;
@@ -62,4 +70,9 @@ private:
     
     // Камера для редактора
     uint32_t m_editorCameraEntity;
+    RuntimeOptions m_options;
+    JobSystem* m_jobs = nullptr;
+    ResourceManager* m_resources = nullptr;
+    size_t m_frame = 0;
+    bool m_demoQueued = false;
 };

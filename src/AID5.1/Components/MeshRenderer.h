@@ -2,6 +2,7 @@
 
 #include <DirectXMath.h>
 #include <string>
+#include "../Resources/AssetData.h"
 
 // Типы примитивов для отрисовки
 enum class PrimitiveType {
@@ -18,6 +19,8 @@ struct MeshRenderer {
     std::string meshAssetPath;
     std::string textureAssetPath;
     std::string shaderAssetPath;
+    ResourceHandle meshResource, textureResource;
+    std::string requestedMeshPath, requestedTexturePath;
     
     MeshRenderer()
         : primitiveType(PrimitiveType::Triangle)

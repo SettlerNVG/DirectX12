@@ -10,6 +10,8 @@
 #include "../Components/Rigidbody.h"
 #include "../Components/Collider.h"
 #include "../Components/Camera.h"
+#include "../Components/Hierarchy.h"
+#include "../Profiling/Profiler.h"
 #include "../Resources/ResourceCatalog.h"
 #include "../Utils/Logger.h"
 #include "../Rendering/D3D12Adapter.h"
@@ -29,7 +31,6 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
-#include <regex>
 #include <sstream>
 
 EditorGUI::EditorGUI()
@@ -151,6 +152,11 @@ bool EditorGUI::Initialize(HWND hwnd, RenderAdapter* renderer) {
 }
 
 void EditorGUI::Shutdown() {
+    CancelBackgroundWork();
+    if (m_jobs) {
+        try { m_jobs->Wait(m_sceneLoad); } catch (...) {}
+        try { m_jobs->Wait(m_sceneCleanup); } catch (...) {}
+    }
     if (!m_initialized) return;
     
     LOG_INFO("Shutting down EditorGUI...");
@@ -212,6 +218,7 @@ void EditorGUI::FreeImGuiSrvDescriptor(ImGui_ImplDX12_InitInfo* info,
 
 void EditorGUI::Update(World* world, float deltaTime) {
     if (!m_initialized || !world) return;
+    PumpSceneLoad(world);
     
     // Обновляем статистику FPS
     m_frameTime = deltaTime * 1000.0f; // в миллисекундах
@@ -245,6 +252,7 @@ void EditorGUI::Update(World* world, float deltaTime) {
     
     // Создаем панель инструментов
     CreateToolbar();
+    CreateLabPanel();
     
     // Создаем панели редактора
     if (m_showSceneHierarchy) {
@@ -510,9 +518,11 @@ void EditorGUI::CreateDockSpace() {
 void EditorGUI::CreateSceneHierarchy(World* world) {
     if (ImGui::Begin("Scene Hierarchy", &m_showSceneHierarchy)) {
         // Получаем все сущности
-        auto entities = world->GetAllEntities();
-        
-        for (uint32_t entity : entities) {
+        const auto& entities = world->GetAllEntities();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(entities.size()));
+        while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+            const uint32_t entity = entities[static_cast<size_t>(row)];
             auto* tag = world->GetComponent<Tag>(entity);
             std::string name = tag ? tag->name : ("Entity " + std::to_string(entity));
             
@@ -646,7 +656,15 @@ void EditorGUI::CreateInspector(World* world) {
 
                     drawAssetCombo("Mesh", AssetType::Mesh, meshRenderer->meshAssetPath);
                     drawAssetCombo("Texture", AssetType::Texture, meshRenderer->textureAssetPath);
-                    drawAssetCombo("Shader", AssetType::Shader, meshRenderer->shaderAssetPath);
+                    ImGui::TextDisabled("Shader: built-in textured pipeline");
+                    if (meshRenderer->meshResource) {
+                        ImGui::Text("Mesh status: %s", ResourceStateName(meshRenderer->meshResource->state));
+                        if (!meshRenderer->meshResource->error.empty()) ImGui::TextWrapped("%s", meshRenderer->meshResource->error.c_str());
+                    }
+                    if (meshRenderer->textureResource) {
+                        ImGui::Text("Texture status: %s", ResourceStateName(meshRenderer->textureResource->state));
+                        if (!meshRenderer->textureResource->error.empty()) ImGui::TextWrapped("%s", meshRenderer->textureResource->error.c_str());
+                    }
                     
                     ImGui::TreePop();
                 }
@@ -799,6 +817,7 @@ void EditorGUI::CreateAssetBrowser() {
     if (ImGui::Begin("Asset Browser", &m_showAssetBrowser)) {
         auto& catalog = ResourceCatalog::GetInstance();
         ImGui::Text("Indexed Assets: %zu", catalog.GetAssetCount());
+        if (catalog.IsRefreshing()) ImGui::TextDisabled("Scanning in background...");
         ImGui::SameLine();
         if (ImGui::Button("Refresh")) {
             catalog.Refresh();
@@ -1202,6 +1221,9 @@ void EditorGUI::SaveScene(World* world, const char* path) {
                  << ", \"isActive\": " << (camera->isActive ? "true" : "false")
                  << " }";
         }
+        if (auto* hierarchy = world->GetComponent<Hierarchy>(entity)) {
+            file << ",\n      \"hierarchy\": { \"parent\": " << hierarchy->parent << " }";
+        }
 
         file << "\n    }";
     }
@@ -1209,123 +1231,13 @@ void EditorGUI::SaveScene(World* world, const char* path) {
     LOG_INFO(std::string("Scene saved to ") + path);
 }
 
-static std::string UnescapeJsonString(const std::string& value) {
-    std::string result;
-    result.reserve(value.size());
-    bool escaped = false;
-    for (char ch : value) {
-        if (escaped) {
-            result.push_back(ch);
-            escaped = false;
-        } else if (ch == '\\') {
-            escaped = true;
-        } else {
-            result.push_back(ch);
-        }
-    }
-    return result;
-}
-
-static bool ExtractStringField(const std::string& object, const std::string& key, std::string& out) {
-    std::regex pattern("\\\"" + key + "\\\"\\s*:\\s*\\\"([^\\\"]*)\\\"");
-    std::smatch match;
-    if (std::regex_search(object, match, pattern)) {
-        out = UnescapeJsonString(match[1].str());
-        return true;
-    }
-    return false;
-}
-
-static bool ExtractIntField(const std::string& object, const std::string& key, int& out) {
-    std::regex pattern("\\\"" + key + "\\\"\\s*:\\s*(-?\\d+)");
-    std::smatch match;
-    if (std::regex_search(object, match, pattern)) {
-        out = std::stoi(match[1].str());
-        return true;
-    }
-    return false;
-}
-
-static bool ExtractFloatField(const std::string& object, const std::string& key, float& out) {
-    std::regex pattern("\\\"" + key + "\\\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
-    std::smatch match;
-    if (std::regex_search(object, match, pattern)) {
-        out = std::stof(match[1].str());
-        return true;
-    }
-    return false;
-}
-
-static bool ExtractBoolField(const std::string& object, const std::string& key, bool& out) {
-    std::regex pattern("\\\"" + key + "\\\"\\s*:\\s*(true|false)");
-    std::smatch match;
-    if (std::regex_search(object, match, pattern)) {
-        out = (match[1].str() == "true");
-        return true;
-    }
-    return false;
-}
-
-static bool ExtractVec3Field(const std::string& object, const std::string& key, DirectX::XMFLOAT3& out) {
-    std::regex pattern("\\\"" + key + "\\\"\\s*:\\s*\\[\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\]");
-    std::smatch match;
-    if (std::regex_search(object, match, pattern)) {
-        out = DirectX::XMFLOAT3(std::stof(match[1].str()), std::stof(match[2].str()), std::stof(match[3].str()));
-        return true;
-    }
-    return false;
-}
-
-static bool ExtractVec4Field(const std::string& object, const std::string& key, DirectX::XMFLOAT4& out) {
-    std::regex pattern("\\\"" + key + "\\\"\\s*:\\s*\\[\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\]");
-    std::smatch match;
-    if (std::regex_search(object, match, pattern)) {
-        out = DirectX::XMFLOAT4(std::stof(match[1].str()), std::stof(match[2].str()), std::stof(match[3].str()), std::stof(match[4].str()));
-        return true;
-    }
-    return false;
-}
-
-static std::vector<std::string> ExtractEntityObjects(const std::string& text) {
-    std::vector<std::string> objects;
-    size_t entitiesPos = text.find("\"entities\"");
-    if (entitiesPos == std::string::npos) {
-        return objects;
-    }
-
-    size_t arrayStart = text.find('[', entitiesPos);
-    if (arrayStart == std::string::npos) {
-        return objects;
-    }
-
-    int depth = 0;
-    size_t objectStart = std::string::npos;
-    for (size_t i = arrayStart + 1; i < text.size(); ++i) {
-        char ch = text[i];
-        if (ch == '{') {
-            if (depth == 0) {
-                objectStart = i;
-            }
-            depth++;
-        } else if (ch == '}') {
-            depth--;
-            if (depth == 0 && objectStart != std::string::npos) {
-                objects.push_back(text.substr(objectStart, i - objectStart + 1));
-                objectStart = std::string::npos;
-            }
-        } else if (ch == ']' && depth == 0) {
-            break;
-        }
-    }
-    return objects;
-}
-
 void EditorGUI::NewScene(World* world) {
     if (!world) {
         return;
     }
 
-    world->Clear();
+    CancelBackgroundWork();
+    auto old = std::make_unique<World>(); world->SwapScene(*old); RetireScene(std::move(old));
     m_hasSelectedEntity = false;
     m_selectedEntity = 0;
 
@@ -1369,105 +1281,134 @@ void EditorGUI::NewScene(World* world) {
 }
 
 void EditorGUI::LoadScene(World* world, const char* path) {
-    if (!world || !path) {
-        return;
+    if (!world || !path || !m_jobs) return;
+    if (!m_sceneLoad.IsComplete() || m_buildWorld) {
+        LOG_WARNING("A scene is already loading"); return;
     }
+    m_sceneLoad = JobGroup{};
+    m_sceneMailbox = std::make_shared<SceneMailbox>();
+    const auto mailbox = m_sceneMailbox;
+    const std::string filename(path);
+    auto task = [mailbox, filename] {
+        try {
+            auto document = std::make_unique<SceneDocument>(LoadSceneDocument(filename, [mailbox] { return mailbox->cancelled.load(); }));
+            std::lock_guard<std::mutex> lock(mailbox->mutex);
+            if (!mailbox->cancelled.load()) mailbox->document = std::move(document);
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(mailbox->mutex); mailbox->error = e.what();
+        }
+    };
+    if (m_resources && m_resources->IsSynchronous()) task();
+    else if (!m_jobs->Submit(m_sceneLoad, task, JobLane::Streaming, JobPriority::High)) LOG_WARNING("Scene job rejected during shutdown");
+}
 
-    std::ifstream file(path);
-    if (!file) {
-        LOG_ERROR(std::string("Failed to open scene: ") + path);
-        return;
+void EditorGUI::SetLabServices(JobSystem* jobs, ResourceManager* resources, RenderSystem* renderSystem, bool interactive) {
+    m_jobs = jobs; m_resources = resources; m_renderSystem = renderSystem; m_labInteractive = interactive;
+}
+
+void EditorGUI::CancelBackgroundWork() {
+    if (m_sceneMailbox) m_sceneMailbox->cancelled.store(true);
+    m_sceneDocument.reset(); m_buildWorld.reset(); m_sceneIds.clear();
+    m_sceneCursor = m_hierarchyCursor = 0;
+}
+
+void EditorGUI::RetireScene(std::unique_ptr<World> world) {
+    if (!world) return;
+    if (m_jobs) {
+        // The old world has no systems and is no longer observed by the editor.
+        // GPU assets used by submitted frames remain retained by the renderer.
+        std::shared_ptr<World> retired(std::move(world));
+        m_jobs->Submit(m_sceneCleanup, [retired] { (void)retired; }, JobLane::Streaming, JobPriority::Low);
     }
+}
 
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    const auto objects = ExtractEntityObjects(buffer.str());
-
-    world->Clear();
-    m_hasSelectedEntity = false;
-    m_selectedEntity = 0;
-
-    bool hasCamera = false;
-    for (const auto& object : objects) {
-        Entity entity = world->CreateEntity();
-
-        std::string tagName;
-        if (ExtractStringField(object, "tag", tagName)) {
-            Tag tag;
-            tag.name = tagName;
-            world->AddComponent<Tag>(entity, tag);
-        }
-
-        if (object.find("\"transform\"") != std::string::npos) {
-            Transform transform;
-            ExtractVec3Field(object, "position", transform.position);
-            ExtractVec3Field(object, "rotation", transform.rotation);
-            ExtractVec3Field(object, "scale", transform.scale);
-            world->AddComponent<Transform>(entity, transform);
-        }
-
-        if (object.find("\"meshRenderer\"") != std::string::npos) {
-            MeshRenderer mesh;
-            int primitive = static_cast<int>(mesh.primitiveType);
-            ExtractIntField(object, "primitiveType", primitive);
-            mesh.primitiveType = static_cast<PrimitiveType>((std::max)(0, (std::min)(2, primitive)));
-            ExtractBoolField(object, "visible", mesh.visible);
-            ExtractVec4Field(object, "color", mesh.color);
-            ExtractStringField(object, "meshAssetPath", mesh.meshAssetPath);
-            ExtractStringField(object, "textureAssetPath", mesh.textureAssetPath);
-            ExtractStringField(object, "shaderAssetPath", mesh.shaderAssetPath);
-            world->AddComponent<MeshRenderer>(entity, mesh);
-        }
-
-        if (object.find("\"rigidbody\"") != std::string::npos) {
-            Rigidbody rigidbody;
-            ExtractFloatField(object, "mass", rigidbody.mass);
-            ExtractBoolField(object, "useGravity", rigidbody.useGravity);
-            ExtractBoolField(object, "isKinematic", rigidbody.isKinematic);
-            ExtractVec3Field(object, "velocity", rigidbody.velocity);
-            world->AddComponent<Rigidbody>(entity, rigidbody);
-        }
-
-        if (object.find("\"collider\"") != std::string::npos) {
-            Collider collider;
-            int colliderType = static_cast<int>(collider.type);
-            ExtractIntField(object, "type", colliderType);
-            collider.type = static_cast<ColliderType>((std::max)(0, (std::min)(1, colliderType)));
-            ExtractBoolField(object, "isTrigger", collider.isTrigger);
-            ExtractVec3Field(object, "halfExtents", collider.halfExtents);
-            ExtractVec3Field(object, "offset", collider.offset);
-            world->AddComponent<Collider>(entity, collider);
-        }
-
-        if (object.find("\"camera\"") != std::string::npos || tagName.find("Camera") != std::string::npos) {
-            Camera camera;
-            camera.yaw = -DirectX::XM_PIDIV2;
-            camera.pitch = DirectX::XMConvertToRadians(-20.0f);
-            ExtractFloatField(object, "fov", camera.fov);
-            ExtractFloatField(object, "nearPlane", camera.nearPlane);
-            ExtractFloatField(object, "farPlane", camera.farPlane);
-            ExtractFloatField(object, "aspectRatio", camera.aspectRatio);
-            ExtractFloatField(object, "yaw", camera.yaw);
-            ExtractFloatField(object, "pitch", camera.pitch);
-            ExtractBoolField(object, "isActive", camera.isActive);
-            world->AddComponent<Camera>(entity, camera);
-            hasCamera = true;
+void EditorGUI::PumpSceneLoad(World* world) {
+    ZoneScopedN("Scene.MainThreadPump");
+    if (!m_sceneDocument && m_sceneMailbox && !m_sceneMailbox->cancelled.load()) {
+        std::lock_guard<std::mutex> lock(m_sceneMailbox->mutex);
+        if (!m_sceneMailbox->error.empty()) {
+            LOG_ERROR(m_sceneMailbox->error); m_sceneMailbox->error.clear(); m_sceneMailbox->cancelled.store(true);
+        } else if (m_sceneMailbox->document) {
+            m_sceneDocument = std::move(m_sceneMailbox->document);
+            m_buildWorld = std::make_unique<World>(); m_sceneIds.clear();
+            m_sceneIds.reserve(m_sceneDocument->entities.size()); m_sceneCursor = m_hierarchyCursor = 0;
         }
     }
-
-    if (!hasCamera) {
-        Entity cameraEntity = world->CreateEntity();
-        Transform cameraTransform;
-        cameraTransform.position = DirectX::XMFLOAT3(0.0f, 5.0f, 10.0f);
-        world->AddComponent<Transform>(cameraEntity, cameraTransform);
-        Camera camera;
-        camera.yaw = -DirectX::XM_PIDIV2;
-        camera.pitch = DirectX::XMConvertToRadians(-20.0f);
-        world->AddComponent<Camera>(cameraEntity, camera);
-        Tag tag;
-        tag.name = "Editor Camera";
-        world->AddComponent<Tag>(cameraEntity, tag);
+    if (!m_sceneDocument || !m_buildWorld) return;
+    const auto& entities = m_sceneDocument->entities;
+    constexpr size_t Budget = 128;
+    size_t processed = 0;
+    while (m_sceneCursor < entities.size() && processed++ < Budget) {
+        const auto& source = entities[m_sceneCursor++];
+        const Entity entity = m_buildWorld->CreateEntity(); m_sceneIds.emplace(source.id, entity);
+        m_buildWorld->AddComponent(entity, Tag(source.tag));
+        if (source.transform) {
+            const auto& t = *source.transform;
+            m_buildWorld->AddComponent(entity, Transform(DirectX::XMFLOAT3(t.position.data()), DirectX::XMFLOAT3(t.rotation.data()), DirectX::XMFLOAT3(t.scale.data())));
+        }
+        if (source.mesh) {
+            const auto& m = *source.mesh; MeshRenderer mesh(static_cast<PrimitiveType>(m.primitive), DirectX::XMFLOAT4(m.color.data()));
+            mesh.visible = m.visible; mesh.meshAssetPath = m.mesh; mesh.textureAssetPath = m.texture; mesh.shaderAssetPath = m.shader;
+            m_buildWorld->AddComponent(entity, mesh);
+        }
+        if (source.rigidbody) {
+            const auto& r = *source.rigidbody; Rigidbody rb; rb.mass = r.mass; rb.useGravity = r.gravity; rb.isKinematic = r.kinematic; rb.velocity = DirectX::XMFLOAT3(r.velocity.data());
+            m_buildWorld->AddComponent(entity, rb);
+        }
+        if (source.collider) {
+            const auto& c = *source.collider; Collider collider; collider.type = static_cast<ColliderType>(c.type); collider.isTrigger = c.trigger;
+            collider.halfExtents = DirectX::XMFLOAT3(c.halfExtents.data()); collider.offset = DirectX::XMFLOAT3(c.offset.data()); m_buildWorld->AddComponent(entity, collider);
+        }
+        if (source.camera) {
+            const auto& c = *source.camera; Camera camera; camera.fov = c.fov; camera.nearPlane = c.nearPlane; camera.farPlane = c.farPlane;
+            camera.aspectRatio = c.aspect; camera.yaw = c.yaw; camera.pitch = c.pitch; camera.isActive = c.active; m_buildWorld->AddComponent(entity, camera);
+        }
     }
+    if (m_sceneCursor < entities.size()) return;
+    processed = 0;
+    while (m_hierarchyCursor < entities.size() && processed++ < Budget) {
+        const auto& source = entities[m_hierarchyCursor++];
+        if (!source.parent) continue;
+        const auto entity = m_sceneIds.at(source.id), parent = m_sceneIds.at(source.parent);
+        auto* hierarchy = m_buildWorld->GetComponent<Hierarchy>(entity);
+        if (!hierarchy) hierarchy = m_buildWorld->AddComponent(entity, Hierarchy(parent));
+        else hierarchy->parent = parent;
+        auto* parentHierarchy = m_buildWorld->GetComponent<Hierarchy>(parent);
+        if (!parentHierarchy) parentHierarchy = m_buildWorld->AddComponent(parent, Hierarchy{});
+        parentHierarchy->AddChild(entity);
+    }
+    if (m_hierarchyCursor < entities.size()) return;
+    if (!m_sceneDocument->hasCamera) {
+        const Entity camera = m_buildWorld->CreateEntity(); Transform transform; transform.position = {0,5,-10};
+        Camera component; component.yaw = DirectX::XM_PIDIV2;
+        m_buildWorld->AddComponent(camera, transform); m_buildWorld->AddComponent(camera, component); m_buildWorld->AddComponent(camera, Tag("Editor Camera"));
+    }
+    world->SwapScene(*m_buildWorld); ClearSelection();
+    RetireScene(std::move(m_buildWorld)); m_sceneDocument.reset(); m_sceneIds.clear();
+    LOG_INFO("Scene finalized on main thread");
+}
 
-    LOG_INFO(std::string("Scene loaded from ") + path + " with " + std::to_string(world->GetAllEntities().size()) + " entities");
+void EditorGUI::CreateLabPanel() {
+    if (!m_jobs || !m_resources || !m_renderSystem) return;
+    if (ImGui::Begin("Lab 1 - Job System")) {
+        const auto jobs = m_jobs->GetStats(); const auto resources = m_resources->GetStats();
+        ImGui::Text("Workers: %zu compute / %zu streaming", jobs.computeWorkers, jobs.streamingWorkers);
+        ImGui::Text("Jobs: %zu queued, %zu running, %zu completed", jobs.queued, jobs.active, jobs.completed);
+        ImGui::Text("Resources: %zu ready, %zu pending, %zu failed", resources.ready, resources.queued + resources.loading + resources.cpuReady + resources.uploading, resources.failed);
+        ImGui::Text("Pump: %.3f ms (%zu uploads/frame)", resources.pumpMs, resources.uploadedThisFrame);
+        ImGui::Text("Prepare: %.3f ms | Snapshot: %.3f | Submit: %.3f", m_renderSystem->GetPrepareMs(), m_renderSystem->GetSnapshotMs(), m_renderSystem->GetSubmitMs());
+        if (!m_sceneLoad.IsComplete() || m_buildWorld) ImGui::Text("Scene loading... %zu entities finalized", m_sceneCursor);
+        bool parallel = m_renderSystem->IsParallel();
+        bool synchronous = m_resources->IsSynchronous();
+        ImGui::BeginDisabled(!m_labInteractive);
+        if (ImGui::Checkbox("Parallel render preparation", &parallel)) m_renderSystem->SetParallel(parallel);
+        ImGui::BeginDisabled(!m_resources->IsIdle());
+        if (ImGui::Checkbox("Synchronous loading (baseline)", &synchronous)) m_resources->SetSynchronous(synchronous);
+        ImGui::EndDisabled();
+        if (ImGui::Button("Create 12000-object scene") && m_createScene) { CancelBackgroundWork(); m_createScene(12000); }
+        if (ImGui::Button("Load model/texture batch") && m_loadDemo) m_loadDemo();
+        ImGui::EndDisabled();
+        ImGui::TextWrapped("Pink cubes are placeholders. GPU resources appear after their upload fence. Resource status and errors are shown in the Inspector.");
+    }
+    ImGui::End();
 }

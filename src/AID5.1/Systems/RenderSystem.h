@@ -4,22 +4,37 @@
 #include "../ECS/System.h"
 #include "../Rendering/RenderAdapter.h"
 #include <DirectXMath.h>
+#include "../Jobs/JobSystem.h"
+#include "../Resources/ResourceManager.h"
+#include "../Rendering/RenderPreparation.h"
+#include "../Components/MeshRenderer.h"
 
 class World;
 
 // Система рендеринга для отрисовки всех сущностей с Transform и MeshRenderer
 class RenderSystem : public System {
 public:
-    RenderSystem(RenderAdapter* renderer);
+    RenderSystem(RenderAdapter* renderer, JobSystem* jobs = nullptr, ResourceManager* resources = nullptr);
     ~RenderSystem() override = default;
     
     void Update(World* world, float deltaTime) override;
     int GetLastRenderedCount() const { return m_lastRenderedCount; }
+    void SetParallel(bool parallel) { m_parallel = parallel; }
+    bool IsParallel() const { return m_parallel; }
+    double GetPrepareMs() const { return m_prepareMs; }
+    double GetSnapshotMs() const { return m_snapshotMs; }
+    double GetSubmitMs() const { return m_submitMs; }
 
 private:
     RenderAdapter* m_renderer;
     int m_lastRenderedCount;
     
-    // Вычисление мировой матрицы с учетом иерархии
-    DirectX::XMMATRIX CalculateWorldMatrix(World* world, Entity entity);
+    JobSystem* m_jobs;
+    ResourceManager* m_resources;
+    bool m_parallel = true;
+    double m_prepareMs = 0, m_snapshotMs = 0, m_submitMs = 0;
+    std::vector<RenderSnapshot> m_snapshot;
+    std::vector<PreparedObject> m_prepared;
+    struct DrawSource { PrimitiveType primitive; ResourceHandle mesh, texture; };
+    std::vector<DrawSource> m_drawSources;
 };

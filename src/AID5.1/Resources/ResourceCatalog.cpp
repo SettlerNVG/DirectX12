@@ -5,6 +5,7 @@
 #include <cctype>
 #include <filesystem>
 #include <unordered_set>
+#include "../Profiling/Profiler.h"
 
 namespace fs = std::filesystem;
 
@@ -18,6 +19,38 @@ void ResourceCatalog::SetProjectRoot(const std::string& root) {
 }
 
 void ResourceCatalog::Refresh() {
+    if (!m_jobs) { RefreshSynchronous(); return; }
+    if (!m_scanGroup.IsComplete()) return;
+    m_scanGroup = JobGroup{};
+    const auto result = m_result;
+    result->cancelled.store(false);
+    const auto root = m_projectRoot;
+    m_jobs->Submit(m_scanGroup, [result, root] {
+        ZoneScopedN("Catalog.Scan");
+        ResourceCatalog catalog; catalog.SetProjectRoot(root);
+        try { catalog.RefreshSynchronous([result] { return result->cancelled.load(); }); }
+        catch (const std::exception& e) { std::lock_guard<std::mutex> lock(result->mutex); result->error = e.what(); return; }
+        std::lock_guard<std::mutex> lock(result->mutex);
+        if (result->cancelled.load()) return;
+        result->assets = std::move(catalog.m_assets); result->bytes = catalog.m_totalSizeBytes; result->ready = true;
+    }, JobLane::Streaming, JobPriority::Low);
+}
+void ResourceCatalog::Initialize(JobSystem& jobs, const std::string& root) {
+    Shutdown(); m_result = std::make_shared<ScanResult>(); m_scanGroup = JobGroup{};
+    m_jobs = &jobs; m_projectRoot = root;
+}
+void ResourceCatalog::Pump() {
+    std::lock_guard<std::mutex> lock(m_result->mutex);
+    if (m_result->ready) {
+        m_assets = std::move(m_result->assets); m_totalSizeBytes = m_result->bytes; m_result->ready = false;
+    }
+    if (!m_result->error.empty()) { LOG_ERROR(m_result->error); m_result->error.clear(); }
+}
+void ResourceCatalog::Shutdown() {
+    m_result->cancelled.store(true);
+    if (m_jobs) { try { m_jobs->Wait(m_scanGroup); } catch (...) {} m_jobs = nullptr; }
+}
+void ResourceCatalog::RefreshSynchronous(const CancelCheck& cancelled) {
     m_assets.clear();
     m_totalSizeBytes = 0;
 
@@ -41,7 +74,8 @@ void ResourceCatalog::Refresh() {
     };
 
     for (const auto& root : roots) {
-        ScanDirectory(root);
+        if (cancelled && cancelled()) return;
+        ScanDirectory(root, cancelled);
     }
 
     std::sort(m_assets.begin(), m_assets.end(), [](const AssetInfo& a, const AssetInfo& b) {
@@ -64,17 +98,19 @@ std::vector<const AssetInfo*> ResourceCatalog::GetAssetsByType(AssetType type) c
     return result;
 }
 
-void ResourceCatalog::ScanDirectory(const std::string& directory) {
+void ResourceCatalog::ScanDirectory(const std::string& directory, const CancelCheck& cancelled) {
     std::error_code ec;
-    if (!fs::exists(directory, ec) || !fs::is_directory(directory, ec)) {
+    const auto directoryPath = fs::u8path(directory);
+    if (!fs::exists(directoryPath, ec) || !fs::is_directory(directoryPath, ec)) {
         return;
     }
 
     static const std::unordered_set<std::string> ignoredExtensions = {
-        ".obj", ".pdb", ".ilk", ".idb", ".tlog", ".log", ".exe", ".lib", ".dll"
+        ".pdb", ".ilk", ".idb", ".tlog", ".log", ".exe", ".lib", ".dll"
     };
 
-    for (const auto& entry : fs::recursive_directory_iterator(directory, fs::directory_options::skip_permission_denied, ec)) {
+    for (const auto& entry : fs::recursive_directory_iterator(directoryPath, fs::directory_options::skip_permission_denied, ec)) {
+        if (cancelled && cancelled()) return;
         if (ec || !entry.is_regular_file(ec)) {
             continue;
         }
@@ -102,8 +138,8 @@ void ResourceCatalog::ScanDirectory(const std::string& directory) {
 
         AssetInfo info;
         info.type = type;
-        info.name = path.filename().string();
-        info.path = path.string();
+        info.name = path.filename().u8string();
+        info.path = path.u8string();
         info.sizeBytes = size;
 
         m_totalSizeBytes += size;
@@ -112,7 +148,7 @@ void ResourceCatalog::ScanDirectory(const std::string& directory) {
 }
 
 AssetType ResourceCatalog::ClassifyExtension(const std::string& extension) const {
-    if (extension == ".txt" || extension == ".m3d" || extension == ".fbx" || extension == ".gltf" || extension == ".glb") {
+    if (extension == ".txt" || extension == ".obj") {
         return AssetType::Mesh;
     }
     if (extension == ".dds" || extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".bmp" || extension == ".tga") {

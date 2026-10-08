@@ -51,6 +51,7 @@ public:
     
     // Очистка всего мира
     void Clear();
+    void SwapScene(World& other);
 
 private:
     Entity m_nextEntityId;

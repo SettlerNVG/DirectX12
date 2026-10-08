@@ -7,10 +7,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <functional>
+#include <unordered_map>
+#include "../Jobs/JobSystem.h"
+#include "../Resources/ResourceManager.h"
+#include "../Resources/SceneLoader.h"
 
 // Forward declarations
 class World;
 class RenderAdapter;
+class RenderSystem;
 struct ImGui_ImplDX12_InitInfo;
 
 // Главный класс редактора ImGui
@@ -45,6 +51,10 @@ public:
     float GetViewportHeight() const { return m_viewportHeight; }
     float GetViewportAspectRatio() const { return HasViewportRect() ? (m_viewportWidth / m_viewportHeight) : (800.0f / 600.0f); }
     void SetRuntimeStats(int renderedObjects, int activeCollisions);
+    void SetLabServices(JobSystem* jobs, ResourceManager* resources, RenderSystem* renderSystem, bool interactive);
+    void SetDemoActions(std::function<void()> load, std::function<void(size_t)> scene) { m_loadDemo = std::move(load); m_createScene = std::move(scene); }
+    void ClearSelection() { m_hasSelectedEntity = false; m_selectedEntity = 0; }
+    void CancelBackgroundWork();
     
     // Gizmo операции
     enum class GizmoOperation {
@@ -73,6 +83,9 @@ private:
     void CreateToolbar();
     void CreateAssetBrowser();
     void CreateConsole();
+    void CreateLabPanel();
+    void PumpSceneLoad(World* world);
+    void RetireScene(std::unique_ptr<World> world);
     
     // Gizmo манипуляторы
     void HandleGizmo(World* world);
@@ -142,4 +155,22 @@ private:
     
     // Ссылка на рендер адаптер
     RenderAdapter* m_renderer;
+    JobSystem* m_jobs = nullptr;
+    ResourceManager* m_resources = nullptr;
+    RenderSystem* m_renderSystem = nullptr;
+    bool m_labInteractive = true;
+    std::function<void()> m_loadDemo;
+    std::function<void(size_t)> m_createScene;
+    struct SceneMailbox {
+        std::mutex mutex;
+        std::atomic<bool> cancelled{false};
+        std::unique_ptr<SceneDocument> document;
+        std::string error;
+    };
+    std::shared_ptr<SceneMailbox> m_sceneMailbox;
+    JobGroup m_sceneLoad, m_sceneCleanup;
+    std::unique_ptr<SceneDocument> m_sceneDocument;
+    std::unique_ptr<World> m_buildWorld;
+    std::unordered_map<uint32_t, uint32_t> m_sceneIds;
+    size_t m_sceneCursor = 0, m_hierarchyCursor = 0;
 };

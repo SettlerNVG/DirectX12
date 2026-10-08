@@ -9,6 +9,30 @@ project(AID5.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(Threads REQUIRED)
+option(AID51_ENABLE_TRACY "Enable Tracy 0.12.2 instrumentation" ON)
+add_library(AID51Lab1Core STATIC
+    Jobs/JobSystem.cpp Resources/AssetLoader.cpp Resources/ResourceManager.cpp
+    Rendering/RenderPreparation.cpp Core/RuntimeOptions.cpp Profiling/Benchmark.cpp Resources/SceneLoader.cpp)
+target_link_libraries(AID51Lab1Core PUBLIC Threads::Threads)
+target_include_directories(AID51Lab1Core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(AID51Lab1Core PUBLIC NOMINMAX)
+if(MSVC)
+    target_compile_options(AID51Lab1Core PRIVATE /utf-8)
+endif()
+if(AID51_ENABLE_TRACY)
+    add_library(AID51Tracy STATIC ThirdParty/tracy/public/TracyClient.cpp)
+    target_compile_definitions(AID51Tracy PUBLIC TRACY_ENABLE TRACY_ON_DEMAND TRACY_NO_SYSTEM_TRACING TRACY_NO_SAMPLING)
+    target_link_libraries(AID51Tracy PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(AID51Tracy PUBLIC ws2_32 dbghelp)
+    endif()
+    target_link_libraries(AID51Lab1Core PUBLIC AID51Tracy)
+endif()
+if(NOT WIN32)
+    message(STATUS "Building portable job/loading/render preparation core. DX12 editor requires Windows.")
+    return()
+endif()
 
 set(AID51_VENDORED_VCPKG_PREFIX "${CMAKE_CURRENT_LIST_DIR}/vcpkg_installed/x64-windows/x64-windows")
 if(EXISTS "${AID51_VENDORED_VCPKG_PREFIX}/share/imgui/imgui-config.cmake")
@@ -121,6 +145,7 @@ set(HEADERS
 add_executable(${PROJECT_NAME} WIN32 ${SOURCES} ${HEADERS})
 
 if(MSVC)
+    target_compile_options(${PROJECT_NAME} PRIVATE /utf-8)
     set_target_properties(${PROJECT_NAME} PROPERTIES
         VS_GLOBAL_VcpkgEnabled false
         VS_GLOBAL_VcpkgEnableManifest false
@@ -129,11 +154,13 @@ endif()
 
 # Линкуем DirectX 12 библиотеки и vcpkg пакеты
 target_link_libraries(${PROJECT_NAME}
+    AID51Lab1Core
     imgui::imgui
     imguizmo::imguizmo
     d3d12.lib
     dxgi.lib
     d3dcompiler.lib
+    shell32.lib
 )
 
 # Настройки компилятора

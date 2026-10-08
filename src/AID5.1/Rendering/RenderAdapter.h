@@ -2,6 +2,8 @@
 
 #include <Windows.h>
 #include <DirectXMath.h>
+#include "../Resources/AssetData.h"
+#include "RenderPreparation.h"
 
 // Интерфейс адаптера рендеринга (расширенный для ECS)
 class RenderAdapter {
@@ -21,6 +23,12 @@ public:
     virtual void SetViewMatrix(const DirectX::XMMATRIX& view) = 0;
     virtual void SetProjectionMatrix(const DirectX::XMMATRIX& projection) = 0;
     virtual void SetColor(float r, float g, float b, float a) = 0;
+    virtual Matrix4 GetViewProjection() const = 0;
+    virtual void SetPreparedObject(const PreparedObject& object) = 0;
+    virtual void BindTexture(const std::shared_ptr<GpuAsset>& texture) = 0;
+    virtual void DrawMesh(const std::shared_ptr<GpuAsset>& mesh) = 0;
+    virtual void SetVSync(bool enabled) = 0;
+    virtual void FlushGpu() = 0;
     virtual void SetViewportRect(float x, float y, float width, float height) = 0;
     virtual void ResetViewportRect() = 0;
     

@@ -1,6 +1,10 @@
 #include "Core/Application.h"
 #include "Utils/Logger.h"
 #include <Windows.h>
+#include <shellapi.h>
+#include <algorithm>
+#include <vector>
+#include <stdexcept>
 
 int WINAPI WinMain(
     _In_ HINSTANCE hInstance,
@@ -8,39 +12,39 @@ int WINAPI WinMain(
     _In_ LPSTR lpCmdLine,
     _In_ int nShowCmd)
 {
-    // Включаем консоль для логов
     AllocConsole();
-    FILE* pFile;
-    freopen_s(&pFile, "CONOUT$", "w", stdout);
-    freopen_s(&pFile, "CONOUT$", "w", stderr);
-    
-    LOG_INFO("==============================================");
-    LOG_INFO("  AID5.1 - WYSIWYG Editor with Dear ImGui");
-    LOG_INFO("  DirectX 12 + ECS + Physics + ImGui Editor");
-    LOG_INFO("==============================================");
-    
-    Application app;
-    
-    if (!app.Initialize(hInstance, 1600, 900)) {
-        LOG_ERROR("Failed to initialize application!");
-        return -1;
+    FILE* consoleFile = nullptr;
+    freopen_s(&consoleFile, "CONOUT$", "w", stdout);
+    freopen_s(&consoleFile, "CONOUT$", "w", stderr);
+    int exitCode = 0;
+    bool automated = false;
+    try {
+        int count = 0;
+        LPWSTR* wideArgs = CommandLineToArgvW(GetCommandLineW(), &count);
+        if (!wideArgs) throw std::runtime_error("Cannot read command line");
+        std::vector<std::string> args;
+        try {
+            for (int i = 1; i < count; ++i) {
+                const int size = WideCharToMultiByte(CP_UTF8, 0, wideArgs[i], -1, nullptr, 0, nullptr, nullptr);
+                if (size <= 0) throw std::runtime_error("Cannot convert command line to UTF-8");
+                std::string text(static_cast<size_t>(size), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wideArgs[i], -1, text.data(), size, nullptr, nullptr);
+                text.pop_back(); args.push_back(std::move(text));
+            }
+        } catch (...) { LocalFree(wideArgs); throw; }
+        LocalFree(wideArgs);
+        automated = std::find(args.begin(), args.end(), "--benchmark-output") != args.end()
+            || std::find(args.begin(), args.end(), "--quit-frame") != args.end();
+        Application app(RuntimeOptions::Parse(args));
+        if (!app.Initialize(hInstance, 1600, 900)) throw std::runtime_error("Failed to initialize application; see engine.log");
+        app.Run();
+        app.Shutdown();
+    } catch (const std::exception& e) {
+        LOG_ERROR(e.what());
+        if (!automated) MessageBoxA(nullptr, e.what(), "Lab 1 error", MB_OK | MB_ICONERROR);
+        exitCode = 1;
     }
-    
-    LOG_INFO("Application initialized successfully");
-    LOG_INFO("Starting main loop...");
-    
-    app.Run();
-    
-    LOG_INFO("Shutting down application...");
-    app.Shutdown();
-    
-    LOG_INFO("Application closed successfully");
-    
-    // Закрываем консоль
-    if (pFile) {
-        fclose(pFile);
-    }
+    if (consoleFile) fclose(consoleFile);
     FreeConsole();
-    
-    return 0;
+    return exitCode;
 }

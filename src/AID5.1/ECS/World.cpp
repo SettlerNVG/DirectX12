@@ -51,3 +51,9 @@ void World::Clear() {
     m_entities.clear();
     m_nextEntityId = 1;
 }
+
+void World::SwapScene(World& other) {
+    std::swap(m_nextEntityId, other.m_nextEntityId);
+    m_entities.swap(other.m_entities);
+    m_components.swap(other.m_components);
+}

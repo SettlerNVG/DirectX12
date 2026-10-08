@@ -1,0 +1,105 @@
+#include "SceneLoader.h"
+#include "../ThirdParty/nlohmann/json.hpp"
+#include "../Rendering/RenderPreparation.h"
+#include "../Profiling/Profiler.h"
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
+
+namespace {
+using Json = nlohmann::json;
+template<size_t N> std::array<float, N> Vector(const Json& object, const char* field, std::array<float, N> fallback) {
+    if (!object.contains(field)) return fallback;
+    const auto& value = object.at(field);
+    if (!value.is_array() || value.size() != N) throw std::runtime_error(std::string("Invalid scene vector: ") + field);
+    for (size_t i = 0; i < N; ++i) {
+        fallback[i] = value[i].get<float>();
+        if (!std::isfinite(fallback[i])) throw std::runtime_error("Non-finite scene value");
+    }
+    return fallback;
+}
+float Number(const Json& object, const char* field, float fallback) {
+    const float value = object.value(field, fallback);
+    if (!std::isfinite(value)) throw std::runtime_error(std::string("Invalid scene number: ") + field);
+    return value;
+}
+}
+SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& cancelled) {
+    ZoneScopedN("Scene.ReadAndParse");
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    if (!file) throw std::runtime_error("Cannot open scene: " + path);
+    const auto length = file.tellg();
+    if (length <= 0 || length > 32 * 1024 * 1024) throw std::runtime_error("Scene exceeds 32 MiB limit or is empty");
+    std::string text(static_cast<size_t>(length), '\0'); file.seekg(0);
+    for (size_t offset = 0; offset < text.size();) {
+        if (cancelled && cancelled()) throw std::runtime_error("Scene load cancelled");
+        const size_t count = (std::min)(size_t{65536}, text.size() - offset);
+        if (!file.read(text.data() + offset, static_cast<std::streamsize>(count))) throw std::runtime_error("Scene read failed");
+        offset += count;
+    }
+    auto root = Json::parse(text, [&](int depth, Json::parse_event_t, Json&) {
+        if (depth > 64) throw std::runtime_error("Scene JSON nesting exceeds 64 levels");
+        if (cancelled && cancelled()) throw std::runtime_error("Scene load cancelled");
+        return true;
+    });
+    const auto& entities = root.at("entities");
+    if (!entities.is_array() || entities.size() > 30000) throw std::runtime_error("Invalid scene entity array or more than 30000 entities");
+    SceneDocument document; document.entities.reserve(entities.size());
+    std::unordered_map<uint32_t, size_t> indices;
+    const auto base = std::filesystem::absolute(std::filesystem::u8path(path)).parent_path();
+    auto resourcePath = [&](const Json& object, const char* key) {
+        const auto value = object.value(key, std::string{});
+        if (value.empty()) return value;
+        auto resource = std::filesystem::u8path(value);
+        return (resource.is_absolute() ? resource : base / resource).lexically_normal().u8string();
+    };
+    for (const auto& object : entities) {
+        if (cancelled && cancelled()) throw std::runtime_error("Scene load cancelled");
+        SceneEntityData entity; entity.id = object.value("id", static_cast<uint32_t>(document.entities.size() + 1));
+        if (!entity.id || !indices.emplace(entity.id, document.entities.size()).second) throw std::runtime_error("Duplicate or zero scene entity ID");
+        entity.tag = object.value("tag", std::string{"Unnamed"});
+        if (object.contains("transform")) {
+            const auto& t = object.at("transform"); SceneTransform transform;
+            transform.position = Vector(t, "position", transform.position); transform.rotation = Vector(t, "rotation", transform.rotation); transform.scale = Vector(t, "scale", transform.scale);
+            entity.transform = transform;
+        }
+        if (object.contains("meshRenderer")) {
+            const auto& m = object.at("meshRenderer"); SceneMesh mesh;
+            mesh.primitive = m.value("primitiveType", 0); if (mesh.primitive < 0 || mesh.primitive > 2) throw std::runtime_error("Invalid primitive type");
+            mesh.visible = m.value("visible", true); mesh.color = Vector(m, "color", mesh.color);
+            mesh.mesh = resourcePath(m, "meshAssetPath"); mesh.texture = resourcePath(m, "textureAssetPath"); mesh.shader = resourcePath(m, "shaderAssetPath"); entity.mesh = std::move(mesh);
+        }
+        if (object.contains("rigidbody")) {
+            const auto& r = object.at("rigidbody"); SceneRigidbody rb; rb.mass = Number(r, "mass", 1);
+            if (rb.mass <= 0) throw std::runtime_error("Rigidbody mass must be positive");
+            rb.gravity = r.value("useGravity", true); rb.kinematic = r.value("isKinematic", false); rb.velocity = Vector(r, "velocity", rb.velocity); entity.rigidbody = rb;
+        }
+        if (object.contains("collider")) {
+            const auto& c = object.at("collider"); SceneCollider collider; collider.type = c.value("type", 0);
+            if (collider.type < 0 || collider.type > 1) throw std::runtime_error("Invalid collider type");
+            collider.trigger = c.value("isTrigger", false); collider.halfExtents = Vector(c, "halfExtents", collider.halfExtents); collider.offset = Vector(c, "offset", collider.offset); entity.collider = collider;
+        }
+        if (object.contains("camera")) {
+            const auto& c = object.at("camera"); SceneCamera camera;
+            camera.fov = Number(c, "fov", camera.fov); camera.nearPlane = Number(c, "nearPlane", camera.nearPlane); camera.farPlane = Number(c, "farPlane", camera.farPlane);
+            camera.aspect = Number(c, "aspectRatio", camera.aspect); camera.yaw = Number(c, "yaw", camera.yaw); camera.pitch = Number(c, "pitch", camera.pitch); camera.active = c.value("isActive", true);
+            if (camera.fov <= 0 || camera.fov >= 3.141593f || camera.nearPlane <= 0 || camera.farPlane <= camera.nearPlane || camera.aspect <= 0) throw std::runtime_error("Invalid camera projection");
+            if (!entity.transform) entity.transform = SceneTransform{};
+            entity.camera = camera; document.hasCamera |= camera.active;
+        }
+        if (object.contains("hierarchy")) entity.parent = object.at("hierarchy").value("parent", 0u);
+        document.entities.push_back(std::move(entity));
+    }
+    std::vector<RenderSnapshot> hierarchy(document.entities.size());
+    for (size_t i = 0; i < document.entities.size(); ++i) {
+        const auto parent = document.entities[i].parent;
+        if (!parent) continue;
+        const auto found = indices.find(parent);
+        if (found == indices.end()) throw std::runtime_error("Scene parent is missing");
+        hierarchy[i].parent = static_cast<int32_t>(found->second);
+    }
+    BuildHierarchyLevels(hierarchy);
+    return document;
+}

@@ -6,12 +6,14 @@
 #include <wrl/client.h>
 #include <DirectXMath.h>
 #include <memory>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
 struct Vertex {
     DirectX::XMFLOAT3 position;
     DirectX::XMFLOAT4 color;
+    DirectX::XMFLOAT2 uv{0.0f, 0.0f};
 };
 
 struct ObjectConstants {
@@ -19,7 +21,7 @@ struct ObjectConstants {
     DirectX::XMFLOAT4 objectColor;
 };
 
-class D3D12Adapter : public RenderAdapter {
+class D3D12Adapter : public RenderAdapter, public ResourceUploader {
 public:
     D3D12Adapter();
     ~D3D12Adapter() override;
@@ -37,6 +39,13 @@ public:
     void SetViewMatrix(const DirectX::XMMATRIX& view) override;
     void SetProjectionMatrix(const DirectX::XMMATRIX& projection) override;
     void SetColor(float r, float g, float b, float a) override;
+    Matrix4 GetViewProjection() const override;
+    void SetPreparedObject(const PreparedObject& object) override;
+    void BindTexture(const std::shared_ptr<GpuAsset>& texture) override;
+    void DrawMesh(const std::shared_ptr<GpuAsset>& mesh) override;
+    std::shared_ptr<GpuAsset> Upload(const AssetData& data) override;
+    void SetVSync(bool enabled) override { m_vsync = enabled; }
+    void FlushGpu() override { WaitForGpu(); }
     void SetViewportRect(float x, float y, float width, float height) override;
     void ResetViewportRect() override;
     
@@ -72,7 +81,10 @@ private:
     bool CreatePipelineState();
     bool CreateGeometry();
     
-    void UpdateConstantBuffer();
+    bool UpdateConstantBuffer();
+    void FinishUploads(UINT64 fenceValue);
+    void RetireUploads();
+    bool CreateFallbackTexture();
     void WaitForGpu();
     void MoveToNextFrame();
     
@@ -89,7 +101,6 @@ private:
     
     ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
     ComPtr<ID3D12DescriptorHeap> m_dsvHeap;
-    ComPtr<ID3D12DescriptorHeap> m_cbvHeap;
     ComPtr<ID3D12DescriptorHeap> m_imguiSrvHeap;
     
     ComPtr<ID3D12Resource> m_renderTargets[FrameCount];
@@ -111,7 +122,7 @@ private:
     D3D12_INDEX_BUFFER_VIEW m_cubeIndexBufferView;
     
     // Для множественных объектов
-    static const UINT MaxObjectsPerFrame = 100;
+    static const UINT MaxObjectsPerFrame = 32768;
     UINT m_currentObjectIndex;
     
     // UI буферы
@@ -121,6 +132,7 @@ private:
     
     ComPtr<ID3D12Fence> m_fence;
     UINT64 m_fenceValues[FrameCount];
+    UINT64 m_nextFenceValue = 1;
     HANDLE m_fenceEvent;
     
     UINT m_rtvDescriptorSize;
@@ -143,4 +155,12 @@ private:
     UINT8* m_cbvDataBegin;
     
     float m_clearColor[4];
+    struct DescriptorPool;
+    struct D3DAsset;
+    std::shared_ptr<DescriptorPool> m_textureDescriptors;
+    ComPtr<ID3D12DescriptorHeap> m_textureHeap;
+    std::shared_ptr<GpuAsset> m_whiteTexture, m_boundTexture;
+    std::vector<std::shared_ptr<D3DAsset>> m_pendingUploads, m_uploads;
+    std::vector<std::shared_ptr<GpuAsset>> m_frameAssets[FrameCount];
+    bool m_recording = false, m_prepared = false, m_vsync = true;
 };

@@ -3,6 +3,63 @@
 #include <algorithm>
 #include <d3dcompiler.h>
 #include <stdexcept>
+#include <cstring>
+#include <mutex>
+#include <limits>
+#include "../Profiling/Profiler.h"
+
+struct D3D12Adapter::DescriptorPool {
+    std::mutex mutex;
+    std::vector<UINT> free;
+    UINT Allocate() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (free.empty()) throw std::runtime_error("Texture descriptor capacity exhausted");
+        const UINT slot = free.back(); free.pop_back(); return slot;
+    }
+    void Release(UINT slot) { std::lock_guard<std::mutex> lock(mutex); free.push_back(slot); }
+};
+struct D3D12Adapter::D3DAsset : GpuAsset {
+    ResourceKind kind = ResourceKind::Mesh;
+    ComPtr<ID3D12Resource> vertex, index, texture;
+    std::vector<ComPtr<ID3D12Resource>> uploads;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 readyFence = 0;
+    D3D12_VERTEX_BUFFER_VIEW vb{};
+    D3D12_INDEX_BUFFER_VIEW ib{};
+    UINT indexCount = 0, descriptor = 0;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv{};
+    std::shared_ptr<DescriptorPool> pool;
+    ~D3DAsset() override { if (pool) pool->Release(descriptor); }
+    bool IsReady() const override {
+        if (!readyFence || !fence) return false;
+        const auto completed = fence->GetCompletedValue();
+        return completed != (std::numeric_limits<UINT64>::max)() && completed >= readyFence;
+    }
+};
+
+namespace {
+void CheckHr(HRESULT hr, const char* operation) {
+    if (FAILED(hr)) throw std::runtime_error(std::string(operation) + " failed, HRESULT=" + std::to_string(static_cast<unsigned long>(hr)));
+}
+D3D12_RESOURCE_DESC BufferDesc(UINT64 size) {
+    D3D12_RESOURCE_DESC desc{}; desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size; desc.Height = 1; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1; desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; return desc;
+}
+DXGI_FORMAT ToDxgi(TextureFormat format) {
+    switch (format) {
+        case TextureFormat::Rgba8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case TextureFormat::Bgra8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case TextureFormat::BC1: return DXGI_FORMAT_BC1_UNORM;
+        case TextureFormat::BC2: return DXGI_FORMAT_BC2_UNORM;
+        case TextureFormat::BC3: return DXGI_FORMAT_BC3_UNORM;
+        case TextureFormat::BC4: return DXGI_FORMAT_BC4_UNORM;
+        case TextureFormat::BC5: return DXGI_FORMAT_BC5_UNORM;
+        case TextureFormat::BC7: return DXGI_FORMAT_BC7_UNORM;
+    }
+    throw std::runtime_error("Unknown texture format");
+}
+}
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -83,17 +140,21 @@ bool D3D12Adapter::Initialize(HWND hwnd, int width, int height) {
     XMVECTOR at = XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
     XMVECTOR up = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
     m_viewMatrix = XMMatrixLookAtLH(eye, at, up);
+    if (!CreateFallbackTexture()) return false;
     
     LOG_INFO("DirectX 12 Adapter initialized successfully");
     return true;
 }
 
 void D3D12Adapter::Shutdown() {
-    if (!m_commandQueue || !m_fence) {
-        return;
-    }
-
-    WaitForGpu();
+    if (!m_fenceEvent) return;
+    // Teardown is also called by the destructor after a failed initialization.
+    try { WaitForGpu(); }
+    catch (const std::exception& e) { LOG_ERROR(std::string("GPU shutdown: ") + e.what()); }
+    m_recording = false;
+    m_boundTexture.reset(); m_whiteTexture.reset();
+    for (auto& assets : m_frameAssets) assets.clear();
+    m_pendingUploads.clear(); m_uploads.clear();
     
     if (m_fenceEvent) {
         CloseHandle(m_fenceEvent);
@@ -223,16 +284,16 @@ bool D3D12Adapter::CreateDsvDescriptorHeap() {
         return false;
     }
     
-    // Создаем heap для CBV с достаточным количеством дескрипторов
-    D3D12_DESCRIPTOR_HEAP_DESC cbvHeapDesc = {};
-    cbvHeapDesc.NumDescriptors = MaxObjectsPerFrame;  // Достаточно для всех объектов
-    cbvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    cbvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    
-    if (FAILED(m_device->CreateDescriptorHeap(&cbvHeapDesc, IID_PPV_ARGS(&m_cbvHeap)))) {
-        LOG_ERROR("Failed to create CBV descriptor heap");
+    D3D12_DESCRIPTOR_HEAP_DESC textureHeapDesc = {};
+    textureHeapDesc.NumDescriptors = 2048;
+    textureHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    textureHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(m_device->CreateDescriptorHeap(&textureHeapDesc, IID_PPV_ARGS(&m_textureHeap)))) {
+        LOG_ERROR("Failed to create texture descriptor heap");
         return false;
     }
+    m_textureDescriptors = std::make_shared<DescriptorPool>();
+    for (UINT i = textureHeapDesc.NumDescriptors; i > 0; --i) m_textureDescriptors->free.push_back(i - 1);
     
     return true;
 }
@@ -300,22 +361,30 @@ bool D3D12Adapter::CreateDepthStencil() {
 }
 
 bool D3D12Adapter::CreateRootSignature() {
-    D3D12_DESCRIPTOR_RANGE cbvTable = {};
-    cbvTable.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-    cbvTable.NumDescriptors = 1;
-    cbvTable.BaseShaderRegister = 0;
-    cbvTable.RegisterSpace = 0;
-    cbvTable.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-    
-    D3D12_ROOT_PARAMETER rootParameter = {};
-    rootParameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    rootParameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    rootParameter.DescriptorTable.NumDescriptorRanges = 1;
-    rootParameter.DescriptorTable.pDescriptorRanges = &cbvTable;
+    D3D12_DESCRIPTOR_RANGE srvRange = {};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 1;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    D3D12_ROOT_PARAMETER parameters[2] = {};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    parameters[1].DescriptorTable.NumDescriptorRanges = 1;
+    parameters[1].DescriptorTable.pDescriptorRanges = &srvRange;
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.MaxAnisotropy = 1;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     
     D3D12_ROOT_SIGNATURE_DESC rootSigDesc = {};
-    rootSigDesc.NumParameters = 1;
-    rootSigDesc.pParameters = &rootParameter;
+    rootSigDesc.NumParameters = 2;
+    rootSigDesc.pParameters = parameters;
+    rootSigDesc.NumStaticSamplers = 1;
+    rootSigDesc.pStaticSamplers = &sampler;
     rootSigDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     
     ComPtr<ID3DBlob> signature;
@@ -346,17 +415,21 @@ bool D3D12Adapter::CreatePipelineState() {
             float4x4 gWorldViewProj;
             float4 gObjectColor;
         };
+        Texture2D gTexture : register(t0);
+        SamplerState gSampler : register(s0);
         
         struct VertexIn
         {
             float3 PosL : POSITION;
             float4 Color : COLOR;
+            float2 UV : TEXCOORD;
         };
         
         struct VertexOut
         {
             float4 PosH : SV_POSITION;
             float4 Color : COLOR;
+            float2 UV : TEXCOORD;
         };
         
         VertexOut VS(VertexIn vin)
@@ -364,12 +437,13 @@ bool D3D12Adapter::CreatePipelineState() {
             VertexOut vout;
             vout.PosH = mul(float4(vin.PosL, 1.0f), gWorldViewProj);
             vout.Color = vin.Color * gObjectColor;
+            vout.UV = vin.UV;
             return vout;
         }
         
         float4 PS(VertexOut pin) : SV_Target
         {
-            return pin.Color;
+            return gTexture.Sample(gSampler, pin.UV) * pin.Color;
         }
     )";
     
@@ -377,7 +451,10 @@ bool D3D12Adapter::CreatePipelineState() {
     ComPtr<ID3DBlob> pixelShader;
     ComPtr<ID3DBlob> errors;
     
-    UINT compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+    UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#ifdef _DEBUG
+    compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#endif
     
     if (FAILED(D3DCompile(shaderCode, strlen(shaderCode), nullptr, nullptr, nullptr, 
         "VS", "vs_5_0", compileFlags, 0, &vertexShader, &errors))) {
@@ -401,6 +478,8 @@ bool D3D12Adapter::CreatePipelineState() {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, 
           D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, 
+          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 28,
           D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
     };
     
@@ -482,6 +561,7 @@ bool D3D12Adapter::CreateGeometry() {
         { XMFLOAT3(0.5f, -0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
         { XMFLOAT3(-0.5f, -0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) }
     };
+    for (auto& vertex : quadVertices) vertex.uv = XMFLOAT2(vertex.position.x + 0.5f, 0.5f - vertex.position.y);
     
     const UINT quadBufferSize = sizeof(quadVertices);
     resourceDesc.Width = quadBufferSize;
@@ -514,6 +594,7 @@ bool D3D12Adapter::CreateGeometry() {
         { XMFLOAT3( 0.5f,  0.5f,  0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
         { XMFLOAT3( 0.5f, -0.5f,  0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) }
     };
+    for (auto& vertex : cubeVertices) vertex.uv = XMFLOAT2(vertex.position.x + 0.5f, 0.5f - vertex.position.y);
     
     UINT16 cubeIndices[] = {
         // Front face
@@ -586,7 +667,7 @@ bool D3D12Adapter::CreateGeometry() {
     
     // Константный буфер - достаточно большой для всех объектов
     UINT constantBufferSize = (sizeof(ObjectConstants) + 255) & ~255;  // Выравнивание 256 байт
-    UINT totalBufferSize = constantBufferSize * MaxObjectsPerFrame;
+    UINT totalBufferSize = constantBufferSize * MaxObjectsPerFrame * FrameCount;
     resourceDesc.Width = totalBufferSize;
     
     if (FAILED(m_device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, 
@@ -596,76 +677,51 @@ bool D3D12Adapter::CreateGeometry() {
         return false;
     }
     
-    // Создаем CBV для каждого слота
-    D3D12_CPU_DESCRIPTOR_HANDLE cbvHandle = m_cbvHeap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_GPU_VIRTUAL_ADDRESS cbvAddress = m_constantBuffer->GetGPUVirtualAddress();
-    
-    for (UINT i = 0; i < MaxObjectsPerFrame; i++) {
-        D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
-        cbvDesc.BufferLocation = cbvAddress + (i * constantBufferSize);
-        cbvDesc.SizeInBytes = constantBufferSize;
-        
-        m_device->CreateConstantBufferView(&cbvDesc, cbvHandle);
-        cbvHandle.ptr += m_cbvDescriptorSize;
-    }
-    
-    m_constantBuffer->Map(0, &readRange, reinterpret_cast<void**>(&m_cbvDataBegin));
+    CheckHr(m_constantBuffer->Map(0, &readRange, reinterpret_cast<void**>(&m_cbvDataBegin)), "Map frame constants");
     
     LOG_INFO("Created constant buffer for " + std::to_string(MaxObjectsPerFrame) + " objects");
     
     return true;
 }
 
-void D3D12Adapter::UpdateConstantBuffer() {
+bool D3D12Adapter::UpdateConstantBuffer() {
+    if (m_currentObjectIndex >= MaxObjectsPerFrame) return false;
     // Вычисляем offset для текущего объекта
     UINT constantBufferSize = (sizeof(ObjectConstants) + 255) & ~255;
-    UINT offset = m_currentObjectIndex * constantBufferSize;
+    UINT offset = (m_frameIndex * MaxObjectsPerFrame + m_currentObjectIndex) * constantBufferSize;
     
-    XMMATRIX worldViewProj = m_modelMatrix * m_viewMatrix * m_projectionMatrix;
-    XMStoreFloat4x4(&m_objectConstants.worldViewProj, XMMatrixTranspose(worldViewProj));
-    m_objectConstants.objectColor = m_currentColor;
+    if (!m_prepared) {
+        XMMATRIX worldViewProj = m_modelMatrix * m_viewMatrix * m_projectionMatrix;
+        XMStoreFloat4x4(&m_objectConstants.worldViewProj, XMMatrixTranspose(worldViewProj));
+        m_objectConstants.objectColor = m_currentColor;
+    }
+    m_prepared = false;
     
     // Копируем в правильный offset
     memcpy(m_cbvDataBegin + offset, &m_objectConstants, sizeof(ObjectConstants));
     
-    // Устанавливаем правильный descriptor для этого объекта
-    D3D12_GPU_DESCRIPTOR_HANDLE cbvHandle = m_cbvHeap->GetGPUDescriptorHandleForHeapStart();
-    cbvHandle.ptr += m_currentObjectIndex * m_cbvDescriptorSize;
-    m_commandList->SetGraphicsRootDescriptorTable(0, cbvHandle);
-    
-    // Логирование для отладки (раз в 60 кадров, только для первого объекта)
-    static int frameCounter = 0;
-    if (m_currentObjectIndex == 0 && frameCounter++ % 60 == 0) {
-        XMFLOAT4X4 wvp;
-        XMStoreFloat4x4(&wvp, worldViewProj);
-        LOG_DEBUG("Object " + std::to_string(m_currentObjectIndex) + 
-                  " WVP [0][0]=" + std::to_string(wvp._11) + 
-                  " [1][1]=" + std::to_string(wvp._22) +
-                  " [2][2]=" + std::to_string(wvp._33) +
-                  " [3][3]=" + std::to_string(wvp._44));
-    }
-    
+    m_commandList->SetGraphicsRootConstantBufferView(0, m_constantBuffer->GetGPUVirtualAddress() + offset);
     // Увеличиваем индекс для следующего объекта
     m_currentObjectIndex++;
-    if (m_currentObjectIndex >= MaxObjectsPerFrame) {
-        LOG_WARNING("Too many objects in frame! Max is " + std::to_string(MaxObjectsPerFrame));
-        m_currentObjectIndex = MaxObjectsPerFrame - 1;
-    }
+    return true;
 }
 
 void D3D12Adapter::BeginFrame() {
+    ZoneScopedN("Render.BeginFrame");
+    m_frameAssets[m_frameIndex].clear(); // This frame slot's fence was waited in MoveToNextFrame.
+    RetireUploads();
     // Сбрасываем счетчик объектов в начале кадра
     m_currentObjectIndex = 0;
     
-    m_commandAllocators[m_frameIndex]->Reset();
-    m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), m_pipelineState.Get());
+    CheckHr(m_commandAllocators[m_frameIndex]->Reset(), "Reset allocator");
+    CheckHr(m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), m_pipelineState.Get()), "Reset command list");
+    m_recording = true; m_prepared = false;
+    m_boundTexture.reset(); // Root tables must be recorded again after a command-list reset.
     
     m_commandList->SetGraphicsRootSignature(m_rootSignature.Get());
     
-    ID3D12DescriptorHeap* ppHeaps[] = { m_cbvHeap.Get() };
+    ID3D12DescriptorHeap* ppHeaps[] = { m_textureHeap.Get() };
     m_commandList->SetDescriptorHeaps(_countof(ppHeaps), ppHeaps);
-    
-    // НЕ устанавливаем descriptor table здесь - это будет делаться в UpdateConstantBuffer для каждого объекта
     
     ResetViewportRect();
     
@@ -688,9 +744,11 @@ void D3D12Adapter::BeginFrame() {
     m_commandList->ClearRenderTargetView(rtvHandle, m_clearColor, 0, nullptr);
     m_commandList->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 
         1.0f, 0, 0, nullptr);
+    BindTexture({});
 }
 
 void D3D12Adapter::EndFrame() {
+    ZoneScopedN("Render.EndFrame");
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = m_renderTargets[m_frameIndex].Get();
@@ -699,12 +757,16 @@ void D3D12Adapter::EndFrame() {
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     
     m_commandList->ResourceBarrier(1, &barrier);
-    m_commandList->Close();
+    CheckHr(m_commandList->Close(), "Close command list"); m_recording = false;
     
     ID3D12CommandList* ppCommandLists[] = { m_commandList.Get() };
     m_commandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
     
-    m_swapChain->Present(1, 0);
+    const UINT64 fenceValue = m_nextFenceValue++;
+    CheckHr(m_commandQueue->Signal(m_fence.Get(), fenceValue), "Signal frame fence");
+    m_fenceValues[m_frameIndex] = fenceValue;
+    FinishUploads(fenceValue);
+    CheckHr(m_swapChain->Present(m_vsync ? 1 : 0, 0), "Present");
     
     MoveToNextFrame();
 }
@@ -719,6 +781,7 @@ void D3D12Adapter::Clear(float r, float g, float b, float a) {
 }
 
 void D3D12Adapter::SetModelMatrix(const XMMATRIX& model) {
+    m_prepared = false;
     m_modelMatrix = model;
 }
 
@@ -781,7 +844,7 @@ void D3D12Adapter::ResetViewportRect() {
 }
 
 void D3D12Adapter::DrawTriangle() {
-    UpdateConstantBuffer();
+    if (!UpdateConstantBuffer()) return;
     
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_commandList->IASetVertexBuffers(0, 1, &m_triangleVertexBufferView);
@@ -789,7 +852,7 @@ void D3D12Adapter::DrawTriangle() {
 }
 
 void D3D12Adapter::DrawQuad() {
-    UpdateConstantBuffer();
+    if (!UpdateConstantBuffer()) return;
     
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_commandList->IASetVertexBuffers(0, 1, &m_quadVertexBufferView);
@@ -797,7 +860,7 @@ void D3D12Adapter::DrawQuad() {
 }
 
 void D3D12Adapter::DrawCube() {
-    UpdateConstantBuffer();
+    if (!UpdateConstantBuffer()) return;
     
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_commandList->IASetVertexBuffers(0, 1, &m_cubeVertexBufferView);
@@ -818,27 +881,28 @@ void D3D12Adapter::WaitForGpu() {
         return;
     }
 
-    const UINT64 fence = m_fenceValues[m_frameIndex];
-    m_commandQueue->Signal(m_fence.Get(), fence);
-    
-    if (m_fence->GetCompletedValue() < fence) {
-        m_fence->SetEventOnCompletion(fence, m_fenceEvent);
-        WaitForSingleObject(m_fenceEvent, INFINITE);
+    ZoneScopedN("Render.GpuFlushWait");
+    const UINT64 fence = m_nextFenceValue++;
+    CheckHr(m_commandQueue->Signal(m_fence.Get(), fence), "Signal GPU flush fence");
+    const auto completed = m_fence->GetCompletedValue();
+    if (completed == (std::numeric_limits<UINT64>::max)()) throw std::runtime_error("D3D12 device removed during GPU flush");
+    if (completed < fence) {
+        CheckHr(m_fence->SetEventOnCompletion(fence, m_fenceEvent), "Set GPU flush event");
+        if (WaitForSingleObject(m_fenceEvent, 10000) != WAIT_OBJECT_0) throw std::runtime_error("GPU flush fence timed out");
+        if (m_fence->GetCompletedValue() == (std::numeric_limits<UINT64>::max)()) throw std::runtime_error("D3D12 device removed during GPU flush");
     }
 }
 
 void D3D12Adapter::MoveToNextFrame() {
-    const UINT64 currentFenceValue = m_fenceValues[m_frameIndex];
-    m_commandQueue->Signal(m_fence.Get(), currentFenceValue);
-    
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
-    
-    if (m_fence->GetCompletedValue() < m_fenceValues[m_frameIndex]) {
-        m_fence->SetEventOnCompletion(m_fenceValues[m_frameIndex], m_fenceEvent);
-        WaitForSingleObject(m_fenceEvent, INFINITE);
+    const auto completed = m_fence->GetCompletedValue();
+    if (completed == (std::numeric_limits<UINT64>::max)()) throw std::runtime_error("D3D12 device removed during rendering");
+    if (completed < m_fenceValues[m_frameIndex]) {
+        ZoneScopedN("Render.GpuFrameWait");
+        CheckHr(m_fence->SetEventOnCompletion(m_fenceValues[m_frameIndex], m_fenceEvent), "Wait frame fence");
+        if (WaitForSingleObject(m_fenceEvent, 10000) != WAIT_OBJECT_0) throw std::runtime_error("GPU frame fence timed out");
+        if (m_fence->GetCompletedValue() == (std::numeric_limits<UINT64>::max)()) throw std::runtime_error("D3D12 device removed during frame wait");
     }
-    
-    m_fenceValues[m_frameIndex] = currentFenceValue + 1;
 }
 
 void D3D12Adapter::DrawUIRect(float x, float y, float width, float height, float r, float g, float b, float a) {
@@ -855,7 +919,8 @@ void D3D12Adapter::DrawUIRect(float x, float y, float width, float height, float
     
     XMMATRIX identityMatrix = XMMatrixIdentity();
     m_modelMatrix = identityMatrix;
-    UpdateConstantBuffer();
+    BindTexture({});
+    if (!UpdateConstantBuffer()) return;
     
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_commandList->IASetVertexBuffers(0, 1, &m_uiVertexBufferView);
@@ -864,4 +929,145 @@ void D3D12Adapter::DrawUIRect(float x, float y, float width, float height, float
 
 UINT D3D12Adapter::GetCurrentObjectIndex() const {
     return m_currentObjectIndex;
+}
+
+Matrix4 D3D12Adapter::GetViewProjection() const {
+    XMFLOAT4X4 matrix;
+    XMStoreFloat4x4(&matrix, m_viewMatrix * m_projectionMatrix);
+    Matrix4 result;
+    static_assert(sizeof(result) == sizeof(matrix), "Matrix layout mismatch");
+    std::memcpy(result.data(), &matrix, sizeof(matrix)); return result;
+}
+
+void D3D12Adapter::SetPreparedObject(const PreparedObject& object) {
+    XMFLOAT4X4 matrix;
+    std::memcpy(&matrix, object.worldViewProjection.data(), sizeof(matrix));
+    XMStoreFloat4x4(&m_objectConstants.worldViewProj, XMMatrixTranspose(XMLoadFloat4x4(&matrix)));
+    m_objectConstants.objectColor = XMFLOAT4(object.color.data());
+    m_prepared = true;
+}
+
+void D3D12Adapter::BindTexture(const std::shared_ptr<GpuAsset>& texture) {
+    auto asset = std::dynamic_pointer_cast<D3DAsset>(texture);
+    if (!asset || asset->kind != ResourceKind::Texture || !asset->IsReady()) asset = std::dynamic_pointer_cast<D3DAsset>(m_whiteTexture);
+    if (!asset) return;
+    if (asset == m_boundTexture) return;
+    m_boundTexture = asset;
+    m_commandList->SetGraphicsRootDescriptorTable(1, asset->srv);
+    m_frameAssets[m_frameIndex].push_back(asset);
+}
+
+void D3D12Adapter::DrawMesh(const std::shared_ptr<GpuAsset>& mesh) {
+    const auto asset = std::dynamic_pointer_cast<D3DAsset>(mesh);
+    if (!asset || asset->kind != ResourceKind::Mesh || !asset->IsReady() || !UpdateConstantBuffer()) return;
+    m_frameAssets[m_frameIndex].push_back(asset);
+    m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m_commandList->IASetVertexBuffers(0, 1, &asset->vb);
+    m_commandList->IASetIndexBuffer(&asset->ib);
+    m_commandList->DrawIndexedInstanced(asset->indexCount, 1, 0, 0, 0);
+}
+
+std::shared_ptr<GpuAsset> D3D12Adapter::Upload(const AssetData& data) {
+    ZoneScopedN("Render.RecordUpload");
+    if (!m_recording) throw std::runtime_error("Resource pump must run inside a frame");
+    auto asset = std::make_shared<D3DAsset>(); asset->fence = m_fence;
+    auto create = [&](const D3D12_RESOURCE_DESC& desc, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
+        ComPtr<ID3D12Resource> result;
+        D3D12_HEAP_PROPERTIES heap{}; heap.Type = type;
+        CheckHr(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&result)), "Create upload resource");
+        return result;
+    };
+    const D3D12_RANGE readRange{0, 0};
+    if (const auto* mesh = std::get_if<MeshData>(&data)) {
+        asset->kind = ResourceKind::Mesh;
+        static_assert(offsetof(AssetVertex, color) == 12 && offsetof(AssetVertex, uv) == 28, "Mesh input layout mismatch");
+        const UINT64 vbBytes = mesh->vertices.size() * sizeof(AssetVertex), ibBytes = mesh->indices.size() * sizeof(uint32_t);
+        asset->vertex = create(BufferDesc(vbBytes), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        asset->index = create(BufferDesc(ibBytes), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto vbUpload = create(BufferDesc(vbBytes), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto ibUpload = create(BufferDesc(ibBytes), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* mapped = nullptr;
+        CheckHr(vbUpload->Map(0, &readRange, &mapped), "Map vertex upload"); std::memcpy(mapped, mesh->vertices.data(), static_cast<size_t>(vbBytes)); vbUpload->Unmap(0, nullptr);
+        CheckHr(ibUpload->Map(0, &readRange, &mapped), "Map index upload"); std::memcpy(mapped, mesh->indices.data(), static_cast<size_t>(ibBytes)); ibUpload->Unmap(0, nullptr);
+        asset->uploads = {vbUpload, ibUpload};
+        asset->vb = {asset->vertex->GetGPUVirtualAddress(), static_cast<UINT>(vbBytes), sizeof(AssetVertex)};
+        asset->ib = {asset->index->GetGPUVirtualAddress(), static_cast<UINT>(ibBytes), DXGI_FORMAT_R32_UINT};
+        asset->indexCount = static_cast<UINT>(mesh->indices.size());
+        m_pendingUploads.push_back(asset); // Retain resources before command recording.
+        m_commandList->CopyBufferRegion(asset->vertex.Get(), 0, vbUpload.Get(), 0, vbBytes);
+        m_commandList->CopyBufferRegion(asset->index.Get(), 0, ibUpload.Get(), 0, ibBytes);
+        D3D12_RESOURCE_BARRIER barriers[2]{};
+        for (size_t i = 0; i < 2; ++i) {
+            barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[i].Transition.pResource = i == 0 ? asset->vertex.Get() : asset->index.Get();
+            barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barriers[i].Transition.StateAfter = i == 0 ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER : D3D12_RESOURCE_STATE_INDEX_BUFFER;
+            barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        }
+        m_commandList->ResourceBarrier(2, barriers);
+    } else {
+        asset->kind = ResourceKind::Texture;
+        const auto& texture = std::get<TextureData>(data);
+        if (texture.mips.empty()) throw std::runtime_error("Texture has no mips");
+        D3D12_RESOURCE_DESC desc{}; desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = texture.width; desc.Height = texture.height; desc.DepthOrArraySize = 1;
+        desc.MipLevels = static_cast<UINT16>(texture.mips.size()); desc.Format = ToDxgi(texture.format); desc.SampleDesc.Count = 1;
+        asset->texture = create(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(texture.mips.size());
+        std::vector<UINT> rows(texture.mips.size()); std::vector<UINT64> rowBytes(texture.mips.size()); UINT64 total = 0;
+        m_device->GetCopyableFootprints(&desc, 0, desc.MipLevels, 0, footprints.data(), rows.data(), rowBytes.data(), &total);
+        auto upload = create(BufferDesc(total), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        uint8_t* mapped = nullptr;
+        CheckHr(upload->Map(0, &readRange, reinterpret_cast<void**>(&mapped)), "Map texture upload");
+        for (size_t i = 0; i < texture.mips.size(); ++i) {
+            const auto& mip = texture.mips[i];
+            if (rows[i] != mip.rows || rowBytes[i] != mip.rowBytes) { upload->Unmap(0, nullptr); throw std::runtime_error("Invalid texture footprint"); }
+            for (size_t row = 0; row < mip.rows; ++row) std::memcpy(mapped + footprints[i].Offset + row * footprints[i].Footprint.RowPitch,
+                texture.bytes.data() + mip.offset + row * mip.rowBytes, mip.rowBytes);
+        }
+        upload->Unmap(0, nullptr); asset->uploads.push_back(upload);
+        asset->descriptor = m_textureDescriptors->Allocate(); asset->pool = m_textureDescriptors;
+        auto cpu = m_textureHeap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += size_t(asset->descriptor) * m_cbvDescriptorSize;
+        asset->srv = m_textureHeap->GetGPUDescriptorHandleForHeapStart(); asset->srv.ptr += size_t(asset->descriptor) * m_cbvDescriptorSize;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{}; srv.Format = desc.Format; srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; srv.Texture2D.MipLevels = desc.MipLevels;
+        m_device->CreateShaderResourceView(asset->texture.Get(), &srv, cpu);
+        m_pendingUploads.push_back(asset);
+        for (UINT i = 0; i < desc.MipLevels; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION destination{}; destination.pResource = asset->texture.Get();
+            destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; destination.SubresourceIndex = i;
+            D3D12_TEXTURE_COPY_LOCATION source{}; source.pResource = upload.Get(); source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; source.PlacedFootprint = footprints[i];
+            m_commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        }
+        D3D12_RESOURCE_BARRIER barrier{}; barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = asset->texture.Get(); barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; m_commandList->ResourceBarrier(1, &barrier);
+    }
+    return asset;
+}
+
+void D3D12Adapter::FinishUploads(UINT64 fenceValue) {
+    for (auto& asset : m_pendingUploads) { asset->readyFence = fenceValue; m_uploads.push_back(std::move(asset)); }
+    m_pendingUploads.clear();
+}
+void D3D12Adapter::RetireUploads() {
+    m_uploads.erase(std::remove_if(m_uploads.begin(), m_uploads.end(), [](const auto& asset) {
+        if (!asset->IsReady()) return false;
+        asset->uploads.clear(); return true;
+    }), m_uploads.end());
+}
+bool D3D12Adapter::CreateFallbackTexture() {
+    try {
+        CheckHr(m_commandAllocators[m_frameIndex]->Reset(), "Reset fallback allocator");
+        CheckHr(m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), nullptr), "Reset fallback commands");
+        m_recording = true;
+        TextureData white; white.width = white.height = 1; white.bytes = {255, 255, 255, 255}; white.mips.push_back({1,1,0,4,1});
+        m_whiteTexture = Upload(white);
+        CheckHr(m_commandList->Close(), "Close fallback commands"); m_recording = false;
+        ID3D12CommandList* commands[] = {m_commandList.Get()}; m_commandQueue->ExecuteCommandLists(1, commands);
+        const UINT64 fence = m_nextFenceValue++; CheckHr(m_commandQueue->Signal(m_fence.Get(), fence), "Signal fallback upload");
+        FinishUploads(fence); WaitForGpu(); RetireUploads();
+        return m_whiteTexture->IsReady();
+    } catch (const std::exception& e) { LOG_ERROR(e.what()); m_recording = false; return false; }
 }
