@@ -1,11 +1,13 @@
 #pragma once
 
+#include "../ThirdParty/concurrentqueue/concurrentqueue.h"
+#include "../ThirdParty/concurrentqueue/lightweightsemaphore.h"
 #include <array>
 #include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -60,18 +62,27 @@ public:
 private:
     struct Job { std::function<void()> task; std::shared_ptr<JobGroup::State> group; };
     struct Lane {
-        std::mutex mutex;
-        std::condition_variable available;
-        std::array<std::deque<Job>, 3> queues;
+        std::array<moodycamel::ConcurrentQueue<Job>, 3> queues;
+        moodycamel::LightweightSemaphore available;
         std::vector<std::thread> workers;
-        bool stopping = false;
-        size_t ticket = 0;
+        std::atomic<size_t> workerCount{0}, ticket{0};
+
+        bool BeginSubmit();
+        void EndSubmit();
+        void CloseSubmissions();
+        bool IsStopping() const;
+
+    private:
+        // The high bit closes admission. The low bits count publishers still inside Submit.
+        static constexpr size_t Closed = size_t{1} << (std::numeric_limits<size_t>::digits - 1);
+        std::atomic<size_t> submissions{0};
+        moodycamel::LightweightSemaphore submissionsDrained;
     };
     Lane m_compute, m_streaming;
     std::atomic<size_t> m_queued{0}, m_active{0}, m_completed{0};
     std::mutex m_shutdownMutex;
     Lane& SelectLane(JobLane lane);
-    bool PopLocked(Lane& lane, Job& job);
+    bool TakeAvailableJob(Lane& lane, Job& job);
     bool HelpCompute();
     void Worker(Lane& lane, const char* name);
     void Execute(Job job);

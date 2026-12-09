@@ -69,14 +69,16 @@ void ResourceManager::Pump() {
     for (auto& [key, record] : m_cache) {
         if (record->state == ResourceState::Uploading && record->gpu && record->gpu->IsReady()) record->state = ResourceState::Ready;
     }
-    while (!m_ready.empty() && m_lastPump.uploadedThisFrame < maxUploadsPerFrame) {
+    size_t uploadAttempts = 0;
+    while (!m_ready.empty() && uploadAttempts < maxUploadsPerFrame) {
         const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         // A single upload is indivisible; maxUploadsPerFrame is the hard limit.
-        if (m_lastPump.uploadedThisFrame && elapsed >= pumpBudgetMs) break;
+        if (uploadAttempts && elapsed >= pumpBudgetMs) break;
         auto completion = std::move(m_ready.front()); m_ready.pop_front(); --m_inFlight;
         if (!completion.error.empty()) {
             completion.record->state = ResourceState::Failed; completion.record->error = std::move(completion.error); continue;
         }
+        ++uploadAttempts;
         try {
             ZoneScopedN("Resource.GpuFinalize");
             completion.record->gpu = m_uploader.Upload(*completion.data);

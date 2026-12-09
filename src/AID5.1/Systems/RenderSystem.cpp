@@ -14,7 +14,7 @@ void RenderSystem::Update(World* world, float deltaTime) {
     (void)deltaTime;
     ZoneScopedN("RenderSystem");
     using Clock = std::chrono::steady_clock;
-    const auto started = Clock::now();
+    const auto snapshotStarted = Clock::now();
     auto elapsed = [](Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
     {
         ZoneScopedN("Render.Snapshot");
@@ -56,14 +56,15 @@ void RenderSystem::Update(World* world, float deltaTime) {
             m_drawSources[i] = {mesh->primitiveType, mesh->meshResource, mesh->textureResource};
         }
     }
-    m_snapshotMs = elapsed(started);
+    m_snapshotMs = elapsed(snapshotStarted);
+    const auto prepareStarted = Clock::now();
     try { PrepareRenderObjects(m_snapshot, m_renderer->GetViewProjection(), m_prepared, m_jobs, m_parallel); }
     catch (const std::exception& e) {
         LOG_ERROR(std::string("Render hierarchy rejected: ") + e.what());
         for (auto& object : m_snapshot) object.parent = -1;
         PrepareRenderObjects(m_snapshot, m_renderer->GetViewProjection(), m_prepared, m_jobs, false);
     }
-    m_prepareMs = elapsed(started);
+    m_prepareMs = elapsed(prepareStarted);
     const auto submitStarted = Clock::now(); m_lastRenderedCount = 0;
     {
         ZoneScopedN("Render.SubmitDraws");
