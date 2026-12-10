@@ -1,0 +1,224 @@
+{
+  "scene": "Relay Station",
+  "entities": [
+    {
+      "tag": "Stage Camera",
+      "transform": {
+        "position": [
+          -11.6,
+          17.8,
+          -23.5
+        ]
+      },
+      "camera": {
+        "yaw": 1.078814,
+        "pitch": -0.643651,
+        "fov": 0.59,
+        "nearPlane": 0.15,
+        "farPlane": 120
+      }
+    },
+    {
+      "tag": "Station Deck",
+      "transform": {
+        "position": [
+          0,
+          0,
+          0
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/station-deck.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Bulkhead Frame",
+      "transform": {
+        "position": [
+          0,
+          0,
+          0
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/bulkhead-frame.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Door",
+      "transform": {
+        "position": [
+          0,
+          0.95,
+          0
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/lift-shutter.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Pressure Plate",
+      "transform": {
+        "position": [
+          3,
+          0.14,
+          -2.7
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/pressure-switch.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Trap Trigger",
+      "transform": {
+        "position": [
+          0,
+          0.1,
+          3.8
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/hazard-bay.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Exit Trigger",
+      "transform": {
+        "position": [
+          0,
+          0.1,
+          7.5
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/exit-relay.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Relay Terminal A",
+      "transform": {
+        "position": [
+          -5.4,
+          0.55,
+          -3.25
+        ],
+        "rotation": [
+          0,
+          -0.35,
+          0
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/relay-terminal.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Relay Terminal B",
+      "transform": {
+        "position": [
+          5.37,
+          0.55,
+          5.23
+        ],
+        "rotation": [
+          0,
+          0.32,
+          0
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/relay-terminal.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    },
+    {
+      "tag": "Player",
+      "transform": {
+        "position": [
+          0,
+          0.55,
+          -7
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "models/courier.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "script": {
+        "file": "puzzle.py",
+        "class": "Player",
+        "fields": {
+          "move_speed": 5.0,
+          "door_seconds": 5.0,
+          "plate_radius": 1.1,
+          "trap_radius": 1.45,
+          "exit_radius": 1.15,
+          "require_key": true
+        }
+      }
+    }
+  ]
+}

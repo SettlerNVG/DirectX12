@@ -18,7 +18,9 @@ struct Vertex {
 
 struct ObjectConstants {
     DirectX::XMFLOAT4X4 worldViewProj;
+    DirectX::XMFLOAT4X4 world;
     DirectX::XMFLOAT4 objectColor;
+    float lighting = 0.0f;
 };
 
 class D3D12Adapter : public RenderAdapter, public ResourceUploader {
@@ -31,6 +33,7 @@ public:
     
     void BeginFrame() override;
     void EndFrame() override;
+    void Resize(int width, int height) override;
     
     void Clear(float r, float g, float b, float a) override;
     

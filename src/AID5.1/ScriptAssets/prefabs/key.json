@@ -1,0 +1,31 @@
+{
+  "entities": [
+    {
+      "tag": "Key Pickup",
+      "transform": {
+        "rotation": [
+          0,
+          -0.42,
+          0
+        ]
+      },
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "../models/access-key.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "script": {
+        "file": "puzzle.py",
+        "class": "KeyPickup",
+        "fields": {
+          "pickup_radius": 0.95
+        }
+      }
+    }
+  ]
+}

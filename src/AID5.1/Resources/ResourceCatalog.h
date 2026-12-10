@@ -26,7 +26,7 @@ public:
     static ResourceCatalog& GetInstance();
 
     void SetProjectRoot(const std::string& root);
-    void Initialize(JobSystem& jobs, const std::string& root);
+    void Initialize(JobSystem& jobs, const std::string& root, const std::string& showcase = {});
     void Refresh();
     void Pump();
     void Shutdown();
@@ -46,6 +46,7 @@ private:
     AssetType ClassifyExtension(const std::string& extension) const;
 
     std::string m_projectRoot;
+    std::string m_showcaseRoot;
     std::vector<AssetInfo> m_assets;
     uintmax_t m_totalSizeBytes = 0;
     struct ScanResult {

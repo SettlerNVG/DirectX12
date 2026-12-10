@@ -37,13 +37,20 @@ std::vector<uint8_t> ReadFile(const std::string& path, const CancelCheck& cancel
     }
     return bytes;
 }
-void ValidateMesh(const MeshData& mesh) {
+void ValidateMesh(MeshData& mesh) {
     if (mesh.vertices.empty() || mesh.indices.empty() || mesh.indices.size() % 3) throw std::runtime_error("Mesh has no valid triangles");
     if (mesh.vertices.size() > 1000000 || mesh.indices.size() > 8000000 ||
         mesh.vertices.size() * sizeof(AssetVertex) + mesh.indices.size() * sizeof(uint32_t) > MaxAssetBytes)
         throw std::runtime_error("Mesh exceeds memory limit");
+    mesh.bounds.minimum = mesh.bounds.maximum = mesh.vertices.front().position;
     for (const auto& v : mesh.vertices) {
-        for (float x : v.position) if (!std::isfinite(x)) throw std::runtime_error("Non-finite vertex");
+        for (size_t axis = 0; axis < v.position.size(); ++axis) {
+            const float x = v.position[axis];
+            if (!std::isfinite(x)) throw std::runtime_error("Non-finite vertex");
+            mesh.bounds.minimum[axis] = std::min(mesh.bounds.minimum[axis], x);
+            mesh.bounds.maximum[axis] = std::max(mesh.bounds.maximum[axis], x);
+        }
+        for (float x : v.color) if (!std::isfinite(x)) throw std::runtime_error("Non-finite vertex color");
         for (float x : v.normal) if (!std::isfinite(x)) throw std::runtime_error("Non-finite normal");
         for (float x : v.uv) if (!std::isfinite(x)) throw std::runtime_error("Non-finite UV");
     }
@@ -99,7 +106,8 @@ size_t ObjIndex(const std::string& token, size_t size) {
 MeshData LoadObj(const std::vector<uint8_t>& bytes, const CancelCheck& cancelled) {
     ZoneScopedN("Resource.ParseMeshOBJ");
     std::istringstream input(std::string(bytes.begin(), bytes.end()));
-    std::vector<std::array<float, 3>> positions, normals;
+    std::vector<AssetVertex> positions;
+    std::vector<std::array<float, 3>> normals;
     std::vector<std::array<float, 2>> uvs;
     MeshData mesh; std::string line; size_t lines = 0;
     while (std::getline(input, line)) {
@@ -108,9 +116,20 @@ MeshData LoadObj(const std::vector<uint8_t>& bytes, const CancelCheck& cancelled
         if (type == "v" || type == "vn") {
             std::array<float, 3> value{};
             if (!(row >> value[0] >> value[1] >> value[2])) throw std::runtime_error("Malformed OBJ vector");
-            auto& target = type == "v" ? positions : normals;
-            if (target.size() >= 1000000) throw std::runtime_error("OBJ exceeds vertex limit");
-            target.push_back(value);
+            if (type == "v") {
+                if (positions.size() >= 1000000) throw std::runtime_error("OBJ exceeds vertex limit");
+                AssetVertex vertex;
+                vertex.position = value;
+                std::array<float, 3> color{};
+                // OBJ files may append normalized RGB after XYZ. A standalone W still uses white.
+                if (row >> color[0] >> color[1] >> color[2]) {
+                    for (size_t i = 0; i < color.size(); ++i) vertex.color[i] = std::clamp(color[i], 0.0f, 1.0f);
+                }
+                positions.push_back(vertex);
+            } else {
+                if (normals.size() >= 1000000) throw std::runtime_error("OBJ exceeds normal limit");
+                normals.push_back(value);
+            }
         } else if (type == "vt") {
             std::array<float, 2> value{};
             if (!(row >> value[0] >> value[1])) throw std::runtime_error("Malformed OBJ UV");
@@ -123,8 +142,7 @@ MeshData LoadObj(const std::vector<uint8_t>& bytes, const CancelCheck& cancelled
                 if (face.size() >= 1024 || mesh.vertices.size() >= 1000000) throw std::runtime_error("OBJ face or mesh exceeds limit");
                 const auto slash = token.find('/');
                 const auto second = slash == std::string::npos ? slash : token.find('/', slash + 1);
-                AssetVertex v;
-                v.position = positions.at(ObjIndex(token.substr(0, slash), positions.size()));
+                AssetVertex v = positions.at(ObjIndex(token.substr(0, slash), positions.size()));
                 if (slash != std::string::npos) {
                     const auto uv = token.substr(slash + 1, second == std::string::npos ? second : second - slash - 1);
                     if (!uv.empty()) v.uv = uvs.at(ObjIndex(uv, uvs.size()));

@@ -28,7 +28,13 @@ public:
     double pumpBudgetMs = 2.0;
 
 private:
-    struct Completion { ResourceHandle record; std::shared_ptr<AssetData> data; std::string error; };
+    struct Completion {
+        ResourceHandle record;
+        std::shared_ptr<AssetData> data;
+        std::unique_ptr<PickGeometry> pickGeometry;
+        std::string error;
+        size_t Bytes() const;
+    };
     struct Mailbox { std::mutex mutex; std::deque<Completion> completed; std::atomic<bool> cancelled{false}; };
     struct RequestEntry { ResourceHandle record; JobPriority priority; };
     JobSystem& m_jobs;

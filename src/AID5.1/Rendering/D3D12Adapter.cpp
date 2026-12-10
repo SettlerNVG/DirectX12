@@ -1,4 +1,5 @@
 #include "D3D12Adapter.h"
+#include "PrimitiveGeometry.h"
 #include "../Utils/Logger.h"
 #include <algorithm>
 #include <d3dcompiler.h>
@@ -38,6 +39,18 @@ struct D3D12Adapter::D3DAsset : GpuAsset {
 };
 
 namespace {
+template<size_t N>
+std::array<Vertex, N> PrimitiveVertices(const PrimitiveGeometry::Position (&positions)[N], bool textured) {
+    std::array<Vertex, N> vertices{};
+    for (size_t i = 0; i < N; ++i) {
+        const auto& p = positions[i];
+        vertices[i].position = DirectX::XMFLOAT3(p.data());
+        vertices[i].color = {1, 1, 1, 1};
+        if (textured) vertices[i].uv = {p[0] + 0.5f, 0.5f - p[1]};
+    }
+    return vertices;
+}
+
 void CheckHr(HRESULT hr, const char* operation) {
     if (FAILED(hr)) throw std::runtime_error(std::string(operation) + " failed, HRESULT=" + std::to_string(static_cast<unsigned long>(hr)));
 }
@@ -79,9 +92,9 @@ D3D12Adapter::D3D12Adapter()
     , m_uiVertexDataBegin(nullptr)
     , m_currentObjectIndex(0) {
     
-    m_clearColor[0] = 0.2f;
-    m_clearColor[1] = 0.3f;
-    m_clearColor[2] = 0.4f;
+    m_clearColor[0] = 0.038f;
+    m_clearColor[1] = 0.055f;
+    m_clearColor[2] = 0.075f;
     m_clearColor[3] = 1.0f;
     
     for (UINT i = 0; i < FrameCount; i++) {
@@ -413,7 +426,9 @@ bool D3D12Adapter::CreatePipelineState() {
         cbuffer ObjectConstants : register(b0)
         {
             float4x4 gWorldViewProj;
+            float4x4 gWorld;
             float4 gObjectColor;
+            float gLighting;
         };
         Texture2D gTexture : register(t0);
         SamplerState gSampler : register(s0);
@@ -430,12 +445,14 @@ bool D3D12Adapter::CreatePipelineState() {
             float4 PosH : SV_POSITION;
             float4 Color : COLOR;
             float2 UV : TEXCOORD;
+            float3 PosW : TEXCOORD1;
         };
         
         VertexOut VS(VertexIn vin)
         {
             VertexOut vout;
             vout.PosH = mul(float4(vin.PosL, 1.0f), gWorldViewProj);
+            vout.PosW = mul(float4(vin.PosL, 1.0f), gWorld).xyz;
             vout.Color = vin.Color * gObjectColor;
             vout.UV = vin.UV;
             return vout;
@@ -443,7 +460,14 @@ bool D3D12Adapter::CreatePipelineState() {
         
         float4 PS(VertexOut pin) : SV_Target
         {
-            return gTexture.Sample(gSampler, pin.UV) * pin.Color;
+            float4 surface = gTexture.Sample(gSampler, pin.UV) * pin.Color;
+            float3 face = cross(ddx(pin.PosW), ddy(pin.PosW));
+            float3 normal = face * rsqrt(max(dot(face, face), 1.0e-12f));
+            float key = saturate(dot(normal, normalize(float3(-0.62f, 0.86f, -0.5f))));
+            float fill = saturate(dot(normal, normalize(float3(0.55f, 0.32f, 0.76f))));
+            float3 ambient = lerp(float3(0.31f, 0.40f, 0.52f), float3(0.57f, 0.65f, 0.74f), saturate(normal.y * 0.5f + 0.5f));
+            float3 light = ambient + key * float3(0.65f, 0.55f, 0.41f) + fill * float3(0.11f, 0.21f, 0.33f);
+            return float4(surface.rgb * lerp(float3(1, 1, 1), light, gLighting), surface.a);
         }
     )";
     
@@ -527,12 +551,8 @@ bool D3D12Adapter::CreateGeometry() {
     D3D12_RANGE readRange = { 0, 0 };
     
     // Треугольник
-    Vertex triangleVertices[] = {
-        { XMFLOAT3(0.0f, 0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(0.5f, -0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(-0.5f, -0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) }
-    };
-    
+    const auto triangleVertices = PrimitiveVertices(PrimitiveGeometry::Triangle, false);
+
     const UINT triangleBufferSize = sizeof(triangleVertices);
     resourceDesc.Width = triangleBufferSize;
     
@@ -545,7 +565,7 @@ bool D3D12Adapter::CreateGeometry() {
     
     UINT8* pDataBegin;
     m_triangleVertexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pDataBegin));
-    memcpy(pDataBegin, triangleVertices, triangleBufferSize);
+    memcpy(pDataBegin, triangleVertices.data(), triangleBufferSize);
     m_triangleVertexBuffer->Unmap(0, nullptr);
     
     m_triangleVertexBufferView.BufferLocation = m_triangleVertexBuffer->GetGPUVirtualAddress();
@@ -553,16 +573,8 @@ bool D3D12Adapter::CreateGeometry() {
     m_triangleVertexBufferView.SizeInBytes = triangleBufferSize;
     
     // Квадрат (2 треугольника)
-    Vertex quadVertices[] = {
-        { XMFLOAT3(-0.5f, 0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(0.5f, 0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(-0.5f, -0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(0.5f, 0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(0.5f, -0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(-0.5f, -0.5f, 0.0f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) }
-    };
-    for (auto& vertex : quadVertices) vertex.uv = XMFLOAT2(vertex.position.x + 0.5f, 0.5f - vertex.position.y);
-    
+    const auto quadVertices = PrimitiveVertices(PrimitiveGeometry::Quad, true);
+
     const UINT quadBufferSize = sizeof(quadVertices);
     resourceDesc.Width = quadBufferSize;
     
@@ -574,7 +586,7 @@ bool D3D12Adapter::CreateGeometry() {
     }
     
     m_quadVertexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pDataBegin));
-    memcpy(pDataBegin, quadVertices, quadBufferSize);
+    memcpy(pDataBegin, quadVertices.data(), quadBufferSize);
     m_quadVertexBuffer->Unmap(0, nullptr);
     
     m_quadVertexBufferView.BufferLocation = m_quadVertexBuffer->GetGPUVirtualAddress();
@@ -582,35 +594,8 @@ bool D3D12Adapter::CreateGeometry() {
     m_quadVertexBufferView.SizeInBytes = quadBufferSize;
     
     // Куб (8 вершин, 36 индексов для 12 треугольников)
-    Vertex cubeVertices[] = {
-        // Front face
-        { XMFLOAT3(-0.5f, -0.5f, -0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(-0.5f,  0.5f, -0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3( 0.5f,  0.5f, -0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3( 0.5f, -0.5f, -0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        // Back face
-        { XMFLOAT3(-0.5f, -0.5f,  0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3(-0.5f,  0.5f,  0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3( 0.5f,  0.5f,  0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) },
-        { XMFLOAT3( 0.5f, -0.5f,  0.5f), XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f) }
-    };
-    for (auto& vertex : cubeVertices) vertex.uv = XMFLOAT2(vertex.position.x + 0.5f, 0.5f - vertex.position.y);
-    
-    UINT16 cubeIndices[] = {
-        // Front face
-        0, 1, 2, 0, 2, 3,
-        // Back face
-        4, 6, 5, 4, 7, 6,
-        // Left face
-        4, 5, 1, 4, 1, 0,
-        // Right face
-        3, 2, 6, 3, 6, 7,
-        // Top face
-        1, 5, 6, 1, 6, 2,
-        // Bottom face
-        4, 0, 3, 4, 3, 7
-    };
-    
+    const auto cubeVertices = PrimitiveVertices(PrimitiveGeometry::Cube, true);
+
     const UINT cubeVertexBufferSize = sizeof(cubeVertices);
     resourceDesc.Width = cubeVertexBufferSize;
     
@@ -622,7 +607,7 @@ bool D3D12Adapter::CreateGeometry() {
     }
     
     m_cubeVertexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pDataBegin));
-    memcpy(pDataBegin, cubeVertices, cubeVertexBufferSize);
+    memcpy(pDataBegin, cubeVertices.data(), cubeVertexBufferSize);
     m_cubeVertexBuffer->Unmap(0, nullptr);
     
     m_cubeVertexBufferView.BufferLocation = m_cubeVertexBuffer->GetGPUVirtualAddress();
@@ -630,7 +615,7 @@ bool D3D12Adapter::CreateGeometry() {
     m_cubeVertexBufferView.SizeInBytes = cubeVertexBufferSize;
     
     // Индексный буфер для куба
-    const UINT cubeIndexBufferSize = sizeof(cubeIndices);
+    const UINT cubeIndexBufferSize = sizeof(PrimitiveGeometry::CubeIndices);
     resourceDesc.Width = cubeIndexBufferSize;
     
     if (FAILED(m_device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, 
@@ -641,7 +626,7 @@ bool D3D12Adapter::CreateGeometry() {
     }
     
     m_cubeIndexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pDataBegin));
-    memcpy(pDataBegin, cubeIndices, cubeIndexBufferSize);
+    memcpy(pDataBegin, PrimitiveGeometry::CubeIndices, cubeIndexBufferSize);
     m_cubeIndexBuffer->Unmap(0, nullptr);
     
     m_cubeIndexBufferView.BufferLocation = m_cubeIndexBuffer->GetGPUVirtualAddress();
@@ -693,7 +678,9 @@ bool D3D12Adapter::UpdateConstantBuffer() {
     if (!m_prepared) {
         XMMATRIX worldViewProj = m_modelMatrix * m_viewMatrix * m_projectionMatrix;
         XMStoreFloat4x4(&m_objectConstants.worldViewProj, XMMatrixTranspose(worldViewProj));
+        XMStoreFloat4x4(&m_objectConstants.world, XMMatrixTranspose(m_modelMatrix));
         m_objectConstants.objectColor = m_currentColor;
+        m_objectConstants.lighting = 0.0f;
     }
     m_prepared = false;
     
@@ -778,6 +765,19 @@ void D3D12Adapter::Clear(float r, float g, float b, float a) {
     m_clearColor[3] = a;
     
     // Clear теперь только устанавливает цвет, сам clear происходит в BeginFrame
+}
+
+void D3D12Adapter::Resize(int width, int height) {
+    if (width <= 0 || height <= 0 || (width == m_width && height == m_height)) return;
+    WaitForGpu();
+    for (auto& target : m_renderTargets) target.Reset();
+    m_depthStencil.Reset();
+    CheckHr(m_swapChain->ResizeBuffers(FrameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0), "Resize swap chain");
+    m_width = width;
+    m_height = height;
+    m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
+    for (auto& fence : m_fenceValues) fence = 0;
+    if (!CreateRenderTargets() || !CreateDepthStencil()) throw std::runtime_error("Could not recreate resized frame buffers");
 }
 
 void D3D12Adapter::SetModelMatrix(const XMMATRIX& model) {
@@ -943,7 +943,10 @@ void D3D12Adapter::SetPreparedObject(const PreparedObject& object) {
     XMFLOAT4X4 matrix;
     std::memcpy(&matrix, object.worldViewProjection.data(), sizeof(matrix));
     XMStoreFloat4x4(&m_objectConstants.worldViewProj, XMMatrixTranspose(XMLoadFloat4x4(&matrix)));
+    std::memcpy(&matrix, object.world.data(), sizeof(matrix));
+    XMStoreFloat4x4(&m_objectConstants.world, XMMatrixTranspose(XMLoadFloat4x4(&matrix)));
     m_objectConstants.objectColor = XMFLOAT4(object.color.data());
+    m_objectConstants.lighting = 1.0f;
     m_prepared = true;
 }
 

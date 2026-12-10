@@ -3,21 +3,28 @@
 #include "../Components/Transform.h"
 #include "../Components/Camera.h"
 #include "../Utils/Logger.h"
+#include <algorithm>
 
 using namespace DirectX;
 
 CameraSystem::CameraSystem(RenderAdapter* renderer, HWND hwnd)
     : m_renderer(renderer)
     , m_hwnd(hwnd)
-    , m_mouseCaptured(false)
-    , m_firstCapture(true)
-    , m_firstMouse(true)
-    , m_lastMouseX(0.0f)
-    , m_lastMouseY(0.0f) {
+    , m_mouseCaptured(false) {
     LOG_INFO("CameraSystem created");
 }
 
+CameraSystem::~CameraSystem() {
+    if (m_mouseCaptured) ShowCursor(TRUE);
+}
+
 void CameraSystem::Update(World* world, float deltaTime) {
+    const bool navigate = m_navigationAllowed && GetForegroundWindow() == m_hwnd &&
+        (m_mouseCaptured || m_viewportHovered) && (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+    if (m_mouseCaptured && !navigate) {
+        m_mouseCaptured = false;
+        ShowCursor(TRUE);
+    }
     // Получаем все сущности с Transform и Camera
     auto entities = world->GetEntitiesWith<Transform, Camera>();
     
@@ -29,7 +36,7 @@ void CameraSystem::Update(World* world, float deltaTime) {
         }
         
         // Обработка ввода
-        HandleInput(world, entity, deltaTime);
+        if (navigate) HandleInput(world, entity, deltaTime);
         
         // Обновление матриц View и Projection
         UpdateViewProjection(world, entity);
@@ -47,63 +54,25 @@ void CameraSystem::HandleInput(World* world, Entity cameraEntity, float deltaTim
         return;
     }
     
-    // Захват/освобождение мыши по правой кнопке
-    if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) {
-        if (!m_mouseCaptured) {
-            m_mouseCaptured = true;
-            m_firstMouse = true;
-            ShowCursor(FALSE);
-            
-            // Центрируем курсор
-            RECT rect;
-            GetClientRect(m_hwnd, &rect);
-            POINT center = { (rect.right - rect.left) / 2, (rect.bottom - rect.top) / 2 };
-            ClientToScreen(m_hwnd, &center);
-            SetCursorPos(center.x, center.y);
-        }
+    RECT rect{};
+    GetClientRect(m_hwnd, &rect);
+    POINT center{rect.right / 2, rect.bottom / 2};
+    ClientToScreen(m_hwnd, &center);
+
+    if (!m_mouseCaptured) {
+        m_mouseCaptured = true;
+        ShowCursor(FALSE);
     } else {
-        if (m_mouseCaptured) {
-            m_mouseCaptured = false;
-            ShowCursor(TRUE);
+        POINT mouse{};
+        if (GetCursorPos(&mouse)) {
+            camera->yaw -= (mouse.x - center.x) * camera->lookSpeed;
+            camera->pitch -= (mouse.y - center.y) * camera->lookSpeed;
+            const float maxPitch = XM_PIDIV2 - 0.01f;
+            camera->pitch = std::clamp(camera->pitch, -maxPitch, maxPitch);
         }
     }
-    
-    // Управление мышью (только если захвачена)
-    if (m_mouseCaptured) {
-        POINT mousePos;
-        GetCursorPos(&mousePos);
-        ScreenToClient(m_hwnd, &mousePos);
-        
-        if (m_firstMouse) {
-            m_lastMouseX = static_cast<float>(mousePos.x);
-            m_lastMouseY = static_cast<float>(mousePos.y);
-            m_firstMouse = false;
-        }
-        
-        int deltaX = static_cast<int>(mousePos.x - m_lastMouseX);
-        int deltaY = static_cast<int>(mousePos.y - m_lastMouseY);
-        
-        m_lastMouseX = static_cast<float>(mousePos.x);
-        m_lastMouseY = static_cast<float>(mousePos.y);
-        
-        camera->yaw += deltaX * camera->lookSpeed;
-        camera->pitch -= deltaY * camera->lookSpeed;
-        
-        // Ограничение pitch
-        const float maxPitch = XM_PIDIV2 - 0.01f;
-        if (camera->pitch > maxPitch) camera->pitch = maxPitch;
-        if (camera->pitch < -maxPitch) camera->pitch = -maxPitch;
-        
-        // Возвращаем курсор в центр
-        RECT rect;
-        GetClientRect(m_hwnd, &rect);
-        POINT center = { (rect.right - rect.left) / 2, (rect.bottom - rect.top) / 2 };
-        ClientToScreen(m_hwnd, &center);
-        SetCursorPos(center.x, center.y);
-        m_lastMouseX = static_cast<float>((rect.right - rect.left) / 2);
-        m_lastMouseY = static_cast<float>((rect.bottom - rect.top) / 2);
-    }
-    
+    SetCursorPos(center.x, center.y);
+
     // Управление WASD
     XMVECTOR forward = camera->GetForward();
     XMVECTOR right = camera->GetRight();
@@ -135,6 +104,7 @@ void CameraSystem::HandleInput(World* world, Entity cameraEntity, float deltaTim
     if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {
         speed *= 2.0f;
     }
+    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) speed *= 0.35f;
     
     // Нормализуем и применяем движение
     if (!XMVector3Equal(movement, XMVectorZero())) {

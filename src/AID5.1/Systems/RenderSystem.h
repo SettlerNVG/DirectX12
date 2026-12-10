@@ -4,6 +4,7 @@
 #include "../ECS/System.h"
 #include "../Rendering/RenderAdapter.h"
 #include <DirectXMath.h>
+#include <optional>
 #include "../Jobs/JobSystem.h"
 #include "../Resources/ResourceManager.h"
 #include "../Rendering/RenderPreparation.h"
@@ -18,6 +19,9 @@ public:
     ~RenderSystem() override = default;
     
     void Update(World* world, float deltaTime) override;
+    // UV coordinates refer to the displayed viewport. An empty optional means it has no current frame.
+    std::optional<Entity> Pick(const World& world, float u, float v) const;
+    void InvalidateView() { m_renderedWorld = nullptr; }
     int GetLastRenderedCount() const { return m_lastRenderedCount; }
     void SetParallel(bool parallel) { m_parallel = parallel; }
     bool IsParallel() const { return m_parallel; }
@@ -35,6 +39,9 @@ private:
     double m_prepareMs = 0, m_snapshotMs = 0, m_submitMs = 0;
     std::vector<RenderSnapshot> m_snapshot;
     std::vector<PreparedObject> m_prepared;
-    struct DrawSource { PrimitiveType primitive; ResourceHandle mesh, texture; };
+    struct DrawSource { PrimitiveType primitive; ResourceHandle mesh, texture; bool drawsMesh = false; };
     std::vector<DrawSource> m_drawSources;
+    const World* m_renderedWorld = nullptr;
+    uint64_t m_renderedGeneration = 0;
+    Matrix4 m_renderedViewProjection{};
 };

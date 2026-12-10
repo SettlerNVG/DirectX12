@@ -6,6 +6,11 @@
 ResourceManager::ResourceManager(JobSystem& jobs, ResourceUploader& uploader) : m_jobs(jobs), m_uploader(uploader) {}
 ResourceManager::~ResourceManager() { Shutdown(); }
 
+size_t ResourceManager::Completion::Bytes() const {
+    return (data ? AssetDataBytes(*data) : 0) +
+        (pickGeometry ? pickGeometry->positions.size() * sizeof(std::array<float, 3>) : 0);
+}
+
 ResourceHandle ResourceManager::Request(const std::string& path, ResourceKind kind, JobPriority priority) {
     ZoneScopedN("Resource.Request");
     if (m_stopped || path.empty()) return {};
@@ -38,6 +43,12 @@ void ResourceManager::StartPending() {
             Completion completion; completion.record = record;
             try {
                 completion.data = std::make_shared<AssetData>(LoadAssetData(record->path, record->kind, [mailbox] { return mailbox->cancelled.load(); }));
+                if (const auto* mesh = std::get_if<MeshData>(completion.data.get())) {
+                    completion.pickGeometry = std::make_unique<PickGeometry>();
+                    auto& positions = completion.pickGeometry->positions;
+                    positions.reserve(mesh->vertices.size());
+                    for (const auto& vertex : mesh->vertices) positions.push_back(vertex.position);
+                }
             } catch (const std::exception& e) { completion.error = e.what(); }
               catch (...) { completion.error = "Unknown loader error"; }
             std::lock_guard<std::mutex> lock(mailbox->mutex);
@@ -83,6 +94,11 @@ void ResourceManager::Pump() {
             ZoneScopedN("Resource.GpuFinalize");
             completion.record->gpu = m_uploader.Upload(*completion.data);
             if (!completion.record->gpu) throw std::runtime_error("GPU upload failed");
+            if (auto* mesh = std::get_if<MeshData>(completion.data.get())) {
+                completion.record->bounds = mesh->bounds;
+                completion.pickGeometry->indices = std::move(mesh->indices);
+                completion.record->pickGeometry = std::move(completion.pickGeometry);
+            }
             completion.record->state = completion.record->gpu->IsReady() ? ResourceState::Ready : ResourceState::Uploading;
             ++m_lastPump.uploadedThisFrame;
         } catch (const std::exception& e) {
@@ -133,8 +149,8 @@ ResourceStats ResourceManager::GetStats() const {
             case ResourceState::Cancelled: break;
         }
     }
-    for (const auto& completion : m_ready) if (completion.data) stats.completionBytes += AssetDataBytes(*completion.data);
+    for (const auto& completion : m_ready) stats.completionBytes += completion.Bytes();
     { std::lock_guard<std::mutex> lock(m_mailbox->mutex);
-      for (const auto& completion : m_mailbox->completed) if (completion.data) stats.completionBytes += AssetDataBytes(*completion.data); }
+      for (const auto& completion : m_mailbox->completed) stats.completionBytes += completion.Bytes(); }
     return stats;
 }

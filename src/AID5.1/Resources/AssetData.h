@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -14,8 +15,16 @@ struct AssetVertex {
     std::array<float, 2> uv{};
     std::array<float, 3> normal{0, 1, 0};
 };
+struct MeshBounds {
+    std::array<float, 3> minimum{}, maximum{};
+};
 struct MeshData {
     std::vector<AssetVertex> vertices;
+    std::vector<uint32_t> indices;
+    MeshBounds bounds{};
+};
+struct PickGeometry {
+    std::vector<std::array<float, 3>> positions;
     std::vector<uint32_t> indices;
 };
 enum class TextureFormat { Rgba8, Bgra8, BC1, BC2, BC3, BC4, BC5, BC7 };
@@ -43,6 +52,8 @@ struct ResourceRecord {
     ResourceState state = ResourceState::Queued; // Written/read only by the main thread.
     std::string error;
     std::shared_ptr<GpuAsset> gpu;
+    std::optional<MeshBounds> bounds;
+    std::unique_ptr<const PickGeometry> pickGeometry;
 };
 using ResourceHandle = std::shared_ptr<ResourceRecord>;
 using CancelCheck = std::function<bool()>;

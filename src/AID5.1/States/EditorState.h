@@ -13,6 +13,7 @@ class PhysicsSystem;
 class RenderSystem;
 class CameraSystem;
 class InputManager;
+class ScriptSystem;
 
 // Состояние редактора - основное состояние для AID5.1
 class EditorState : public GameState {
@@ -58,6 +59,7 @@ private:
     
     // Редактор
     std::unique_ptr<EditorGUI> m_editorGUI;
+    std::unique_ptr<ScriptSystem> m_scripts;
     
     // Менеджер ввода (singleton)
     InputManager* m_inputManager;

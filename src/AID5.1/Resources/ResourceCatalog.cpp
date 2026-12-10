@@ -25,9 +25,9 @@ void ResourceCatalog::Refresh() {
     const auto result = m_result;
     result->cancelled.store(false);
     const auto root = m_projectRoot;
-    m_jobs->Submit(m_scanGroup, [result, root] {
+    m_jobs->Submit(m_scanGroup, [result, root, showcase = m_showcaseRoot] {
         ZoneScopedN("Catalog.Scan");
-        ResourceCatalog catalog; catalog.SetProjectRoot(root);
+        ResourceCatalog catalog; catalog.SetProjectRoot(root); catalog.m_showcaseRoot = showcase;
         try { catalog.RefreshSynchronous([result] { return result->cancelled.load(); }); }
         catch (const std::exception& e) { std::lock_guard<std::mutex> lock(result->mutex); result->error = e.what(); return; }
         std::lock_guard<std::mutex> lock(result->mutex);
@@ -35,9 +35,9 @@ void ResourceCatalog::Refresh() {
         result->assets = std::move(catalog.m_assets); result->bytes = catalog.m_totalSizeBytes; result->ready = true;
     }, JobLane::Streaming, JobPriority::Low);
 }
-void ResourceCatalog::Initialize(JobSystem& jobs, const std::string& root) {
+void ResourceCatalog::Initialize(JobSystem& jobs, const std::string& root, const std::string& showcase) {
     Shutdown(); m_result = std::make_shared<ScanResult>(); m_scanGroup = JobGroup{};
-    m_jobs = &jobs; m_projectRoot = root;
+    m_jobs = &jobs; m_projectRoot = root; m_showcaseRoot = showcase;
 }
 void ResourceCatalog::Pump() {
     std::lock_guard<std::mutex> lock(m_result->mutex);
@@ -73,6 +73,7 @@ void ResourceCatalog::RefreshSynchronous(const CancelCheck& cancelled) {
         m_projectRoot + "\\..\\Chapter 23 Character Animation\\SkinnedMesh\\Models"
     };
 
+    if (!m_showcaseRoot.empty()) ScanDirectory(m_showcaseRoot, cancelled);
     for (const auto& root : roots) {
         if (cancelled && cancelled()) return;
         ScanDirectory(root, cancelled);

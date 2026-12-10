@@ -11,9 +11,10 @@ class World;
 class CameraSystem : public System {
 public:
     CameraSystem(RenderAdapter* renderer, HWND hwnd);
-    ~CameraSystem() override = default;
+    ~CameraSystem() override;
     
     void Update(World* world, float deltaTime) override;
+    void SetNavigation(bool allowed, bool hovered) { m_navigationAllowed = allowed; m_viewportHovered = hovered; }
 
 private:
     void HandleInput(World* world, Entity cameraEntity, float deltaTime);
@@ -24,8 +25,6 @@ private:
     
     // Для управления мышью
     bool m_mouseCaptured;
-    bool m_firstCapture;
-    bool m_firstMouse;
-    float m_lastMouseX;
-    float m_lastMouseY;
+    bool m_navigationAllowed = false;
+    bool m_viewportHovered = false;
 };

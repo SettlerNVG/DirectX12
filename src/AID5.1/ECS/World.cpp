@@ -1,4 +1,5 @@
 #include "World.h"
+#include "../Components/Hierarchy.h"
 #include "../Utils/Logger.h"
 #include <algorithm>
 
@@ -19,6 +20,15 @@ Entity World::CreateEntity() {
 }
 
 void World::DestroyEntity(Entity entity) {
+    if (const auto* hierarchy = GetComponent<Hierarchy>(entity)) {
+        if (auto* parent = GetComponent<Hierarchy>(hierarchy->parent)) parent->RemoveChild(entity);
+    }
+    if (const auto links = m_components.find(typeid(Hierarchy)); links != m_components.end()) {
+        for (auto& [id, component] : links->second) {
+            auto* hierarchy = std::any_cast<Hierarchy>(&component);
+            if (hierarchy && hierarchy->parent == entity) hierarchy->parent = NULL_ENTITY;
+        }
+    }
     // Удаляем все компоненты этой сущности
     for (auto& [typeIndex, componentMap] : m_components) {
         componentMap.erase(entity);
@@ -46,6 +56,7 @@ void World::UpdateSystems(float deltaTime) {
 }
 
 void World::Clear() {
+    ++m_sceneGeneration;
     m_systems.clear();
     m_components.clear();
     m_entities.clear();
@@ -53,7 +64,16 @@ void World::Clear() {
 }
 
 void World::SwapScene(World& other) {
+    ++m_sceneGeneration;
+    ++other.m_sceneGeneration;
     std::swap(m_nextEntityId, other.m_nextEntityId);
     m_entities.swap(other.m_entities);
     m_components.swap(other.m_components);
+}
+
+void World::CopySceneTo(World& other) const {
+    ++other.m_sceneGeneration;
+    other.m_nextEntityId = m_nextEntityId;
+    other.m_entities = m_entities;
+    other.m_components = m_components;
 }

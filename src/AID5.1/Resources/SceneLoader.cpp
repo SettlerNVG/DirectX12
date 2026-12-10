@@ -46,7 +46,9 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
     });
     const auto& entities = root.at("entities");
     if (!entities.is_array() || entities.size() > 30000) throw std::runtime_error("Invalid scene entity array or more than 30000 entities");
-    SceneDocument document; document.entities.reserve(entities.size());
+    SceneDocument document;
+    if (const auto name = root.find("scene"); name != root.end() && name->is_string()) document.name = name->get<std::string>();
+    document.entities.reserve(entities.size());
     std::unordered_map<uint32_t, size_t> indices;
     const auto base = std::filesystem::absolute(std::filesystem::u8path(path)).parent_path();
     auto resourcePath = [&](const Json& object, const char* key) {
@@ -90,6 +92,20 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
             entity.camera = camera; document.hasCamera |= camera.active;
         }
         if (object.contains("hierarchy")) entity.parent = object.at("hierarchy").value("parent", 0u);
+        if (object.contains("script")) {
+            const auto& script = object.at("script");
+            ScriptBehavior behavior{script.at("file").get<std::string>(), script.at("class").get<std::string>(), {}};
+            if (behavior.file.empty() || behavior.className.empty()) throw std::runtime_error("Script requires file and class");
+            const auto fields = script.value("fields", Json::object());
+            if (!fields.is_object()) throw std::runtime_error("Script fields must be an object");
+            for (const auto& [key, value] : fields.items()) {
+                if (value.is_boolean()) behavior.fields.emplace(key, value.get<bool>());
+                else if (value.is_string()) behavior.fields.emplace(key, value.get<std::string>());
+                else if (value.is_number() && std::isfinite(value.get<double>())) behavior.fields.emplace(key, value.get<double>());
+                else throw std::runtime_error("Invalid script field: " + key);
+            }
+            entity.script = std::move(behavior);
+        }
         document.entities.push_back(std::move(entity));
     }
     std::vector<RenderSnapshot> hierarchy(document.entities.size());

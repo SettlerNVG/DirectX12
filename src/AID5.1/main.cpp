@@ -41,7 +41,7 @@ int WINAPI WinMain(
         app.Shutdown();
     } catch (const std::exception& e) {
         LOG_ERROR(e.what());
-        if (!automated) MessageBoxA(nullptr, e.what(), "Lab 1 error", MB_OK | MB_ICONERROR);
+        if (!automated) MessageBoxA(nullptr, e.what(), "AID5.1 error", MB_OK | MB_ICONERROR);
         exitCode = 1;
     }
     if (consoleFile) fclose(consoleFile);

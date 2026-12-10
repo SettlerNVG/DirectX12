@@ -1,5 +1,6 @@
 #pragma once
 #include "AssetData.h"
+#include "../Components/ScriptBehavior.h"
 #include <optional>
 
 struct SceneTransform { std::array<float, 3> position{}, rotation{}, scale{1,1,1}; };
@@ -15,6 +16,11 @@ struct SceneEntityData {
     std::optional<SceneRigidbody> rigidbody;
     std::optional<SceneCollider> collider;
     std::optional<SceneCamera> camera;
+    std::optional<ScriptBehavior> script;
 };
-struct SceneDocument { std::vector<SceneEntityData> entities; bool hasCamera = false; };
+struct SceneDocument {
+    std::vector<SceneEntityData> entities;
+    bool hasCamera = false;
+    std::string name = "Untitled";
+};
 SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& cancelled = {});

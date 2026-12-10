@@ -1,0 +1,27 @@
+{
+  "entities": [
+    {
+      "tag": "Active Spikes",
+      "transform": {},
+      "meshRenderer": {
+        "primitiveType": 2,
+        "meshAssetPath": "../models/spike-array.obj",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "script": {
+        "file": "puzzle.py",
+        "class": "SpikeTrap",
+        "fields": {
+          "hit_radius": 0.95,
+          "warning_seconds": 0.25,
+          "duration": 1.65
+        }
+      }
+    }
+  ]
+}

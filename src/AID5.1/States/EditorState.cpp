@@ -12,6 +12,7 @@
 #include "../Components/Camera.h"
 #include "../Components/Hierarchy.h"
 #include "../Profiling/Profiler.h"
+#include "../Scripting/ScriptSystem.h"
 #include <filesystem>
 #include <cmath>
 #include "../Resources/ResourceCatalog.h"
@@ -55,14 +56,26 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs
     
     // Инициализируем InputManager
     m_inputManager->Initialize(hwnd);
-    ResourceCatalog::GetInstance().Initialize(*jobs, ".");
-    ResourceCatalog::GetInstance().Refresh();
     
     // Добавляем системы в мир
     // Примечание: системы не имеют Initialize метода, они инициализируются в конструкторе
     
     // Создаем редактор
     m_editorGUI = std::make_unique<EditorGUI>();
+    if (!options.entities && options.benchmarkOutput.empty()) {
+        m_scripts = std::make_unique<ScriptSystem>(*jobs, [this, hwnd](const std::string& key) {
+            if (GetForegroundWindow() != hwnd || ImGui::GetIO().WantTextInput) return false;
+            if (key == "left") return m_inputManager->IsKeyPressed(KeyCode::Left);
+            if (key == "right") return m_inputManager->IsKeyPressed(KeyCode::Right);
+            if (key == "up") return m_inputManager->IsKeyPressed(KeyCode::Up);
+            if (key == "down") return m_inputManager->IsKeyPressed(KeyCode::Down);
+            return false;
+        });
+        m_editorGUI->SetScripting(*m_scripts);
+    }
+    const auto showcaseModels = m_scripts ? (m_scripts->AssetRoot() / "models").u8string() : std::string{};
+    ResourceCatalog::GetInstance().Initialize(*jobs, ".", showcaseModels);
+    ResourceCatalog::GetInstance().Refresh();
     m_editorGUI->SetLabServices(jobs, resources, m_renderSystem.get(), options.benchmarkOutput.empty());
     m_editorGUI->SetDemoActions([this] { QueueDemoResources(); }, [this](size_t count) { CreateBenchmarkScene(count); });
     if (!m_editorGUI->Initialize(hwnd, renderer)) {
@@ -73,6 +86,7 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs
     // Создаем тестовую сцену
     CreateTestScene();
     if (options.entities) CreateBenchmarkScene(options.entities);
+    else if (m_scripts) m_editorGUI->OpenShowcase(m_world.get());
     
     m_initialized = true;
     LOG_INFO("EditorState initialized successfully");
@@ -85,6 +99,7 @@ void EditorState::OnEnter() {
 
 void EditorState::OnExit() {
     LOG_INFO("Exiting EditorState");
+    m_scripts.reset();
     
     if (m_editorGUI) {
         m_editorGUI->Shutdown();
@@ -114,6 +129,7 @@ void EditorState::Update(float deltaTime) {
     ++m_frame;
     
     // Обновляем редактор
+    if (m_scripts && !m_editorGUI->IsPlayMode()) m_scripts->PumpReload(*m_world);
     m_editorGUI->Update(m_world.get(), deltaTime);
     UpdateCameraAspectFromViewport();
     
@@ -134,6 +150,10 @@ void EditorState::Render() {
 
 bool EditorState::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (!m_initialized) return false;
+    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && m_editorGUI->IsPlayMode()) {
+        m_editorGUI->StopPlay();
+        return true;
+    }
     
     // Передаем сообщение в ImGui
     return ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
@@ -262,10 +282,12 @@ void EditorState::CreateTestScene() {
 
 void EditorState::UpdateSystems(float deltaTime) {
     // Обновляем камеру всегда
+    m_cameraSystem->SetNavigation(!m_editorGUI->IsPlayMode() && !ImGui::GetIO().WantTextInput, m_editorGUI->IsViewportHovered());
     m_cameraSystem->Update(m_world.get(), deltaTime);
     
     // Обновляем физику только в Play режиме
     if (m_editorGUI->IsPlayMode()) {
+        if (m_scripts) m_scripts->Update(deltaTime);
         m_physicsSystem->Update(m_world.get(), deltaTime);
     }
     
@@ -283,13 +305,12 @@ void EditorState::RenderScene() {
     }
     m_resources->Pump();
 
-    if (m_editorGUI && m_editorGUI->HasViewportRect()) {
-        m_renderer->SetViewportRect(
-            m_editorGUI->GetViewportX(),
-            m_editorGUI->GetViewportY(),
-            m_editorGUI->GetViewportWidth(),
-            m_editorGUI->GetViewportHeight());
-    }
+    if (!m_editorGUI->HasViewportRect()) return;
+    m_renderer->SetViewportRect(
+        m_editorGUI->GetViewportX(),
+        m_editorGUI->GetViewportY(),
+        m_editorGUI->GetViewportWidth(),
+        m_editorGUI->GetViewportHeight());
 
     m_renderSystem->Update(m_world.get(), 0.0f);
     m_renderer->ResetViewportRect();

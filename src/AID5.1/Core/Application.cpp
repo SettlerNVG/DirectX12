@@ -45,7 +45,11 @@ bool Application::Initialize(HINSTANCE hInstance, int width, int height) {
     
     // Создание адаптера рендеринга
     m_renderer = std::make_unique<D3D12Adapter>();
-    if (!m_renderer->Initialize(m_hwnd, width, height)) {
+    RECT client{};
+    GetClientRect(m_hwnd, &client);
+    m_width = client.right;
+    m_height = client.bottom;
+    if (!m_renderer->Initialize(m_hwnd, m_width, m_height)) {
         LOG_ERROR("Failed to initialize renderer");
         return false;
     }
@@ -99,6 +103,18 @@ void Application::Run() {
         const auto frameStart = std::chrono::steady_clock::now();
         ProcessMessages();
         if (!m_isRunning) break;
+        if (IsIconic(m_hwnd)) {
+            WaitMessage();
+            m_timer.Tick();
+            continue;
+        }
+        RECT client{};
+        GetClientRect(m_hwnd, &client);
+        if (client.right > 0 && client.bottom > 0 && (m_width != client.right || m_height != client.bottom)) {
+            m_renderer->Resize(client.right, client.bottom);
+            m_width = client.right;
+            m_height = client.bottom;
+        }
         
         m_timer.Tick();
         float deltaTime = m_timer.GetDeltaTime();
@@ -200,7 +216,7 @@ bool Application::CreateAppWindow(HINSTANCE hInstance, int width, int height) {
     m_hwnd = CreateWindowEx(
         0,
         L"GameEngineWindowClass",
-        L"AID5.1 WYSIWYG Editor - Dear ImGui Integration",
+        L"AID Studio",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         windowRect.right - windowRect.left,
@@ -278,14 +294,6 @@ LRESULT CALLBACK Application::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     switch (msg) {
         case WM_DESTROY:
             PostQuitMessage(0);
-            return 0;
-            
-        case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) {
-                if (app) {
-                    app->Quit();
-                }
-            }
             return 0;
     }
     

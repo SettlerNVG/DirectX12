@@ -22,6 +22,7 @@ Release/
 *.VC.VC.opendb
 
 # Visual Studio
+aid-studio.ini
 .vs/
 *.suo
 *.user

@@ -17,6 +17,7 @@
 class World;
 class RenderAdapter;
 class RenderSystem;
+class ScriptSystem;
 struct ImGui_ImplDX12_InitInfo;
 
 // Главный класс редактора ImGui
@@ -43,8 +44,10 @@ public:
     
     // Режимы редактора
     bool IsPlayMode() const { return m_isPlayMode; }
-    void SetPlayMode(bool playMode) { m_isPlayMode = playMode; }
+    void StopPlay();
+    void SetScripting(ScriptSystem& scripts) { m_scripts = &scripts; }
     bool HasViewportRect() const { return m_viewportWidth > 1.0f && m_viewportHeight > 1.0f; }
+    bool IsViewportHovered() const { return m_viewportHovered; }
     float GetViewportX() const { return m_viewportRenderX; }
     float GetViewportY() const { return m_viewportRenderY; }
     float GetViewportWidth() const { return m_viewportWidth; }
@@ -55,6 +58,7 @@ public:
     void SetDemoActions(std::function<void()> load, std::function<void(size_t)> scene) { m_loadDemo = std::move(load); m_createScene = std::move(scene); }
     void ClearSelection() { m_hasSelectedEntity = false; m_selectedEntity = 0; }
     void CancelBackgroundWork();
+    void OpenShowcase(World* world);
     
     // Gizmo операции
     enum class GizmoOperation {
@@ -80,16 +84,18 @@ private:
     void CreateInspector(World* world);
     void CreateViewport(World* world);
     void CreateStatistics(World* world, float deltaTime);
-    void CreateToolbar();
-    void CreateAssetBrowser();
+    void CreateToolbar(World* world);
+    void CreateAssetBrowser(World* world);
     void CreateConsole();
     void CreateLabPanel();
+    void CreateScriptPanel(World* world);
     void PumpSceneLoad(World* world);
     void RetireScene(std::unique_ptr<World> world);
     
     // Gizmo манипуляторы
     void HandleGizmo(World* world);
-    void DrawGizmo(World* world, uint32_t entity);
+    bool DrawGizmo(World* world, uint32_t entity);
+    void FrameSelection(World* world);
     void CreatePrimitive(World* world, int primitiveType, const char* name);
     void SaveScene(World* world, const char* path);
     void LoadScene(World* world, const char* path);
@@ -107,6 +113,8 @@ private:
     
     // Режим редактора
     bool m_isPlayMode;
+    std::string m_sceneName = "Sandbox";
+    bool m_resetLayout = false;
     
     // Gizmo настройки
     GizmoOperation m_gizmoOperation;
@@ -158,6 +166,7 @@ private:
     JobSystem* m_jobs = nullptr;
     ResourceManager* m_resources = nullptr;
     RenderSystem* m_renderSystem = nullptr;
+    ScriptSystem* m_scripts = nullptr;
     bool m_labInteractive = true;
     std::function<void()> m_loadDemo;
     std::function<void(size_t)> m_createScene;

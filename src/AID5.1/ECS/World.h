@@ -41,6 +41,7 @@ public:
     
     // Получение всех сущностей
     const std::vector<Entity>& GetAllEntities() const { return m_entities; }
+    uint64_t GetSceneGeneration() const { return m_sceneGeneration; }
     
     // Управление системами
     void AddSystem(std::unique_ptr<System> system);
@@ -52,9 +53,11 @@ public:
     // Очистка всего мира
     void Clear();
     void SwapScene(World& other);
+    void CopySceneTo(World& other) const;
 
 private:
     Entity m_nextEntityId;
+    uint64_t m_sceneGeneration = 0;
     std::vector<Entity> m_entities;
     
     // Хранилище компонентов: тип компонента -> (entity -> компонент)
