@@ -50,7 +50,7 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs
     // Создаем системы с правильными конструкторами
     m_physicsSystem = std::make_unique<PhysicsSystem>();
     m_renderSystem = std::make_unique<RenderSystem>(renderer, jobs, resources);
-    m_renderSystem->SetParallel(!options.baseline);
+    m_renderSystem->SetParallel(!options.baseline && !options.serialRenderPreparation);
     m_cameraSystem = std::make_unique<CameraSystem>(renderer, hwnd);
     m_inputManager = &InputManager::GetInstance(); // Singleton
     
@@ -125,7 +125,10 @@ void EditorState::Update(float deltaTime) {
     // Обновляем ввод
     m_inputManager->Update();
     ResourceCatalog::GetInstance().Pump();
-    if (m_options.entities && !m_demoQueued && m_frame >= m_options.loadFrame) QueueDemoResources();
+    if (m_options.entities && !m_demoQueued && m_frame >= m_options.loadFrame) {
+        ZoneScopedN("Benchmark.RequestResourceBatch");
+        QueueDemoResources();
+    }
     ++m_frame;
     
     // Обновляем редактор
@@ -282,7 +285,8 @@ void EditorState::CreateTestScene() {
 
 void EditorState::UpdateSystems(float deltaTime) {
     // Обновляем камеру всегда
-    m_cameraSystem->SetNavigation(!m_editorGUI->IsPlayMode() && !ImGui::GetIO().WantTextInput, m_editorGUI->IsViewportHovered());
+    const bool allowNavigation = m_options.benchmarkOutput.empty() && !m_editorGUI->IsPlayMode() && !ImGui::GetIO().WantTextInput;
+    m_cameraSystem->SetNavigation(allowNavigation, m_editorGUI->IsViewportHovered());
     m_cameraSystem->Update(m_world.get(), deltaTime);
     
     // Обновляем физику только в Play режиме
@@ -360,6 +364,7 @@ void EditorState::CreateBenchmarkScene(size_t count) {
         m_world->AddComponent(entity, MeshRenderer(PrimitiveType::Cube, {0.3f + 0.05f * float(i % 9), 0.55f, 0.8f, 1}));
         m_world->AddComponent(entity, Tag("Benchmark " + std::to_string(i)));
     }
+    m_editorGUI->ClearEditHistory();
     m_editorGUI->ClearSelection();
 }
 

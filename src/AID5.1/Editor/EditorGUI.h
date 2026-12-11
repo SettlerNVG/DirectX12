@@ -57,6 +57,7 @@ public:
     void SetLabServices(JobSystem* jobs, ResourceManager* resources, RenderSystem* renderSystem, bool interactive);
     void SetDemoActions(std::function<void()> load, std::function<void(size_t)> scene) { m_loadDemo = std::move(load); m_createScene = std::move(scene); }
     void ClearSelection() { m_hasSelectedEntity = false; m_selectedEntity = 0; }
+    void ClearEditHistory();
     void CancelBackgroundWork();
     void OpenShowcase(World* world);
     
@@ -94,12 +95,32 @@ private:
     
     // Gizmo манипуляторы
     void HandleGizmo(World* world);
+    void HandleEditShortcuts(World* world);
     bool DrawGizmo(World* world, uint32_t entity);
     void FrameSelection(World* world);
     void CreatePrimitive(World* world, int primitiveType, const char* name);
     void SaveScene(World* world, const char* path);
     void LoadScene(World* world, const char* path);
     void NewScene(World* world);
+
+    struct SceneEdit {
+        uint32_t entity;
+        std::function<void(World&)> toggle;
+    };
+    static constexpr size_t EditHistoryLimit = 64;
+    bool CanEditScene() const;
+    void RecordEdit(SceneEdit edit);
+    void RecordEntityEdit(World& world, uint32_t entity, bool remove);
+    void DeleteSelection(World* world);
+    void UndoEdit(World* world);
+    void RedoEdit(World* world);
+    void ApplyEdit(World* world, size_t index);
+    template<typename Component>
+    void RecordComponentEdit(const Component& component, uint32_t control = 0);
+    template<typename Component>
+    void RecordInspectorEdit(const Component& component);
+    template<typename Component, typename Value, typename Widget>
+    void EditInspectorValue(const Component& component, Value& field, Widget widget);
     static void AllocateImGuiSrvDescriptor(ImGui_ImplDX12_InitInfo* info,
                                            D3D12_CPU_DESCRIPTOR_HANDLE* outCpuHandle,
                                            D3D12_GPU_DESCRIPTOR_HANDLE* outGpuHandle);
@@ -110,6 +131,10 @@ private:
     // Выбранная сущность
     uint32_t m_selectedEntity;
     bool m_hasSelectedEntity;
+    std::vector<SceneEdit> m_editHistory;
+    size_t m_editCursor = 0;
+    uint32_t m_editControl = 0;
+    uint32_t m_gizmoEditEntity = 0;
     
     // Режим редактора
     bool m_isPlayMode;

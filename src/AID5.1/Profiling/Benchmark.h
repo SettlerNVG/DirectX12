@@ -5,6 +5,7 @@
 struct FrameSample {
     size_t frame = 0;
     double frameMs = 0, updateMs = 0, renderMs = 0, prepareMs = 0, snapshotMs = 0, submitMs = 0, pumpMs = 0;
+    double elapsedMs = 0;
     size_t queuedJobs = 0, activeJobs = 0, pendingResources = 0, readyResources = 0, failedResources = 0;
 };
 class BenchmarkRecorder {

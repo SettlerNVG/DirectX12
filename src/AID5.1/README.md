@@ -7,6 +7,36 @@ AID5.1 - это WYSIWYG (What You See Is What You Get) редактор, пос�
 
 При обычном запуске открывается **Relay Station**, демонстрационный уровень с роботом, шлюзом, ключ-картой и ловушкой. Десять OBJ-моделей лежат в [ScriptAssets/models](ScriptAssets/models). Они загружаются через Job System, рисуются цветными вершинами и получают освещение в DirectX 12.
 
+## Карта подсистем
+
+```mermaid
+flowchart TD
+    App["WinMain → Application"] --> State["StateManager → EditorState"]
+    App --> Jobs["JobSystem: Streaming и Compute"]
+    App --> Assets["ResourceManager"]
+    App --> DX["D3D12Adapter"]
+    State --> World["World: сущности и компоненты"]
+    State --> GUI["EditorGUI / Dear ImGui"]
+    State --> Render["RenderSystem"]
+    State --> Scripts["ScriptSystem / CPython"]
+    State --> Physics["PhysicsSystem"]
+    GUI --> World
+    GUI --> Jobs
+    Physics --> World
+    Scripts --> World
+    Scripts --> Jobs
+    Render --> World
+    Render --> Assets
+    Render --> Jobs
+    Render --> DX
+    Assets --> Jobs
+    Assets --> DX
+    Scripts --> Data["ScriptAssets: Python и JSON-префабы"]
+    GUI --> Data
+```
+
+Стрелки показывают вызовы и зависимости. `Application` владеет рендер-адаптером, менеджером ресурсов и Job System. `EditorState` владеет миром и игровыми системами. Редактор вызывает те же системы отрисовки, которые рисуют сцену в Play. В Python остаются правила Relay Station, а C++ предоставляет ECS, ввод, запросы к миру и создание объектов.
+
 ## Основные возможности
 
 ### 🎨 Редактор интерфейса
@@ -113,7 +143,9 @@ vcpkg install imguizmo:x64-windows
 - **Play** запускает сцену, **Stop** и **Esc** возвращают в режим редактирования
 - **F** приближает камеру к выбранной сущности
 - **ЛКМ в 3D-виде** выделяет ближайший видимый объект. Щелчок по фону снимает выделение.
-- **Edit → Delete Selection** удаляет выбранную сущность
+- **Delete** или **Edit → Delete Selection** удаляет выбранную сущность
+- **Ctrl+Z** отменяет правку сцены. **Ctrl+Y** и **Ctrl+Shift+Z** повторяют её.
+- В Edit сохраняются до 64 правок. При открытии или создании другого уровня история очищается.
 - **Open Demo** заново открывает демонстрационный уровень
 - **Window → Reset Layout** восстанавливает раскладку панелей
 

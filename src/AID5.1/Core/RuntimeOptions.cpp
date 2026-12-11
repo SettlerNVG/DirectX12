@@ -17,6 +17,7 @@ RuntimeOptions RuntimeOptions::Parse(const std::vector<std::string>& args) {
             return static_cast<size_t>(n);
         };
         if (arg == "--baseline") result.baseline = true;
+        else if (arg == "--serial-render-prep") result.serialRenderPreparation = true;
         else if (arg == "--no-vsync") result.vsync = false;
         else if (arg == "--workers") result.workers = number(1, 128);
         else if (arg == "--stream-workers") result.streamingWorkers = number(1, 8);

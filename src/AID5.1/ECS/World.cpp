@@ -2,6 +2,7 @@
 #include "../Components/Hierarchy.h"
 #include "../Utils/Logger.h"
 #include <algorithm>
+#include <stdexcept>
 
 World::World() 
     : m_nextEntityId(1) {
@@ -43,6 +44,49 @@ void World::DestroyEntity(Entity entity) {
 
 bool World::IsEntityValid(Entity entity) const {
     return std::find(m_entities.begin(), m_entities.end(), entity) != m_entities.end();
+}
+
+World::RemovedEntity World::ExtractEntity(Entity entity) {
+    const auto position = std::find(m_entities.begin(), m_entities.end(), entity);
+    if (position == m_entities.end()) throw std::invalid_argument("Cannot extract a missing entity");
+    RemovedEntity removed{entity, static_cast<size_t>(position - m_entities.begin()), {}, {}, {}};
+    for (const auto& [type, components] : m_components) {
+        const auto component = components.find(entity);
+        if (component != components.end()) removed.components.emplace_back(type, component->second);
+    }
+
+    const auto& hierarchies = std::as_const(*this).GetComponentMap<Hierarchy>();
+    if (const auto* hierarchy = std::as_const(*this).GetComponent<Hierarchy>(entity)) {
+        if (const auto* parent = std::as_const(*this).GetComponent<Hierarchy>(hierarchy->parent)) {
+            const auto child = std::find(parent->children.begin(), parent->children.end(), entity);
+            if (child != parent->children.end()) removed.indexInParent = child - parent->children.begin();
+        }
+    }
+    for (const auto& [child, component] : hierarchies) {
+        if (std::any_cast<const Hierarchy&>(component).parent == entity) removed.detachedChildren.push_back(child);
+    }
+    DestroyEntity(entity);
+    return removed;
+}
+
+void World::RestoreEntity(const RemovedEntity& entity) {
+    if (IsEntityValid(entity.id)) throw std::invalid_argument("Entity ID is already in use");
+
+    m_entities.insert(m_entities.begin() + std::min(entity.index, m_entities.size()), entity.id);
+    try {
+        for (const auto& [type, component] : entity.components) m_components[type].emplace(entity.id, component);
+        if (const auto* hierarchy = std::as_const(*this).GetComponent<Hierarchy>(entity.id); hierarchy && entity.indexInParent) {
+            if (auto* parent = GetComponent<Hierarchy>(hierarchy->parent)) {
+                parent->children.insert(parent->children.begin() + std::min(*entity.indexInParent, parent->children.size()), entity.id);
+            }
+        }
+        for (Entity id : entity.detachedChildren) {
+            if (auto* child = GetComponent<Hierarchy>(id); child && !child->HasParent()) child->parent = entity.id;
+        }
+    } catch (...) {
+        DestroyEntity(entity.id);
+        throw;
+    }
 }
 
 void World::AddSystem(std::unique_ptr<System> system) {

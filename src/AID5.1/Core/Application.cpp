@@ -97,6 +97,7 @@ bool Application::Initialize(HINSTANCE hInstance, int width, int height) {
 
 void Application::Run() {
     LOG_INFO("Starting main game loop");
+    const auto loopStart = std::chrono::steady_clock::now();
     
     while (m_isRunning) {
         ZoneScopedN("Frame");
@@ -127,6 +128,7 @@ void Application::Run() {
         auto ms = [](auto first, auto last) { return std::chrono::duration<double, std::milli>(last - first).count(); };
         FrameSample sample;
         sample.frame = m_frameNumber++; sample.frameMs = ms(frameStart, frameEnd);
+        sample.elapsedMs = ms(loopStart, frameStart);
         sample.updateMs = ms(updateStart, renderStart); sample.renderMs = ms(renderStart, frameEnd);
         if (auto* state = dynamic_cast<EditorState*>(m_stateManager->GetCurrentState())) {
             sample.prepareMs = state->GetPrepareMs(); sample.snapshotMs = state->GetSnapshotMs(); sample.submitMs = state->GetSubmitMs();

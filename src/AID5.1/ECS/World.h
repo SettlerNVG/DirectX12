@@ -5,8 +5,10 @@
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <typeindex>
 #include <any>
+#include <utility>
 
 // Центральный реестр сущностей и компонентов
 class World {
@@ -18,6 +20,16 @@ public:
     Entity CreateEntity();
     void DestroyEntity(Entity entity);
     bool IsEntityValid(Entity entity) const;
+
+    struct RemovedEntity {
+        Entity id;
+        size_t index;
+        std::vector<std::pair<std::type_index, std::any>> components;
+        std::optional<size_t> indexInParent;
+        std::vector<Entity> detachedChildren;
+    };
+    RemovedEntity ExtractEntity(Entity entity);
+    void RestoreEntity(const RemovedEntity& entity);
     
     // Управление компонентами
     template<typename T>

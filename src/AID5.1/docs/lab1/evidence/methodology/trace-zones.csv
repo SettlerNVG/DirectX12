@@ -1,0 +1,19 @@
+mode,zone,count,thread_ids,first_start_ms,max_ms
+baseline,Benchmark.RequestResourceBatch,1,1,4950.32681,0.190596
+baseline,Frame,4760,1,537.316802,154.496523
+baseline,Resource.CpuLoad,18,1,4953.279495,150.443486
+baseline,Resource.GpuFinalize,18,1,5087.2148,1.544205
+baseline,Render.PrepareObjects,4760,1,538.261746,1.018391
+baseline,Render.PrepareRange,9522,1,536.401691,0.658484
+streaming-only,Benchmark.RequestResourceBatch,1,1,4865.305157,0.137937
+streaming-only,Frame,4763,1,527.943615,3.414811
+streaming-only,Resource.CpuLoad,18,2 3,4867.851434,306.997622
+streaming-only,Resource.GpuFinalize,18,1,4869.609572,1.494607
+streaming-only,Render.PrepareObjects,4764,1,527.017358,1.020408
+streaming-only,Render.PrepareRange,9528,1,527.10356,0.678686
+jobs,Benchmark.RequestResourceBatch,1,1,4316.694877,0.141853
+jobs,Frame,4742,1,537.179181,6.364844
+jobs,Resource.CpuLoad,18,6 7,4318.894942,293.69907
+jobs,Resource.GpuFinalize,18,1,4320.873008,1.46107
+jobs,Render.PrepareObjects,4743,1,536.442407,0.559163
+jobs,Render.PrepareRange,42687,1 2 3 4 5,536.524765,0.383737
