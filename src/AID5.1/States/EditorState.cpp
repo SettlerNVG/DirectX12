@@ -14,6 +14,7 @@
 #include "../Profiling/Profiler.h"
 #include "../Scripting/ScriptSystem.h"
 #include <filesystem>
+#include <algorithm>
 #include <cmath>
 #include "../Resources/ResourceCatalog.h"
 #include "../Utils/Logger.h"
@@ -68,6 +69,10 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs
     
     // Создаем редактор
     m_editorGUI = std::make_unique<EditorGUI>();
+    if (options.benchmarkOutput.empty() && !options.entities) {
+        m_audio = std::make_unique<AudioScene>(*jobs);
+        m_editorGUI->SetAudio(*m_audio);
+    }
     if (!options.entities && options.benchmarkOutput.empty()) {
         m_scripts = std::make_unique<ScriptSystem>(*jobs, [this, hwnd](const std::string& key) {
             if (GetForegroundWindow() != hwnd || ImGui::GetIO().WantTextInput) return false;
@@ -106,11 +111,11 @@ void EditorState::OnEnter() {
 void EditorState::OnExit() {
     LOG_INFO("Exiting EditorState");
     m_scripts.reset();
-    
     if (m_editorGUI) {
         m_editorGUI->Shutdown();
         m_editorGUI.reset();
     }
+    m_audio.reset();
     
     // InputManager - singleton, не удаляем
     m_inputManager = nullptr;
@@ -292,7 +297,9 @@ void EditorState::CreateTestScene() {
 
 void EditorState::UpdateSystems(float deltaTime) {
     // Обновляем камеру всегда
-    const bool allowNavigation = m_options.benchmarkOutput.empty() && !m_editorGUI->IsPlayMode() && !ImGui::GetIO().WantTextInput;
+    const bool playing = m_editorGUI->IsPlayMode();
+    const bool audioGame = m_audio && playing && (m_audio->Active() || !m_world->GetEntitiesWith<AudioEmitter>().empty());
+    const bool allowNavigation = m_options.benchmarkOutput.empty() && (!playing || audioGame) && !ImGui::GetIO().WantTextInput;
     m_cameraSystem->SetNavigation(allowNavigation, m_editorGUI->IsViewportHovered());
     m_cameraSystem->Update(m_world.get(), deltaTime);
     
@@ -302,6 +309,17 @@ void EditorState::UpdateSystems(float deltaTime) {
         m_physicsSystem->Update(m_world.get(), deltaTime);
     }
     
+    if (m_audio) {
+        const auto& io = ImGui::GetIO();
+        const bool keyboard = audioGame && !io.WantTextInput && GetForegroundWindow() == m_inputManager->GetWindowHandle();
+        const int right = keyboard && ImGui::IsKeyDown(ImGuiKey_RightArrow);
+        const int left = keyboard && ImGui::IsKeyDown(ImGuiKey_LeftArrow);
+        m_audio->Update(*m_world, m_cameraSystem->ActiveCamera(), playing,
+            (right - left) * std::min(deltaTime, .1f) * 4.f,
+            keyboard && ImGui::IsKeyPressed(ImGuiKey_Space, false),
+            keyboard && ImGui::IsKeyPressed(ImGuiKey_G, false));
+    }
+
     // Рендер система обновляется всегда для отображения изменений
     if (m_editorGUI) {
         m_editorGUI->SetRuntimeStats(
@@ -343,7 +361,10 @@ void EditorState::UpdateCameraAspectFromViewport() {
 }
 
 double EditorState::GetPrepareMs() const { return m_renderSystem ? m_renderSystem->GetPrepareMs() : 0; }
-void EditorState::CancelBackgroundWork() { if (m_editorGUI) m_editorGUI->CancelBackgroundWork(); }
+void EditorState::CancelBackgroundWork() {
+    if (m_audio) m_audio->engine.Shutdown();
+    if (m_editorGUI) m_editorGUI->CancelBackgroundWork();
+}
 double EditorState::GetSnapshotMs() const { return m_renderSystem ? m_renderSystem->GetSnapshotMs() : 0; }
 double EditorState::GetSubmitMs() const { return m_renderSystem ? m_renderSystem->GetSubmitMs() : 0; }
 

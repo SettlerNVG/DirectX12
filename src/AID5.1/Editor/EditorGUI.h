@@ -45,6 +45,7 @@ public:
     // Режимы редактора
     bool IsPlayMode() const { return m_isPlayMode; }
     void StopPlay();
+    void SetAudio(AudioScene& audio) { m_audio = &audio; }
     void SetScripting(ScriptSystem& scripts) { m_scripts = &scripts; }
     bool HasViewportRect() const { return m_viewportWidth > 1.0f && m_viewportHeight > 1.0f; }
     bool IsViewportHovered() const { return m_viewportHovered; }
@@ -199,6 +200,11 @@ private:
     ResourceManager* m_resources = nullptr;
     RenderSystem* m_renderSystem = nullptr;
     ScriptSystem* m_scripts = nullptr;
+    AudioScene* m_audio = nullptr;
+    std::string m_audioError;
+    bool m_lowPass = false, m_echo = false, m_ducking = true, m_occlusion = true;
+    void CreateAudioPanel(World& world);
+    void StartAudio();
     bool m_labInteractive = true;
     std::function<void()> m_loadDemo;
     std::function<void(size_t)> m_createScene;

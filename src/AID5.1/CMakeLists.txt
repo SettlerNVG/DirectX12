@@ -12,6 +12,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 option(AID51_ENABLE_TRACY "Enable Tracy 0.12.2 instrumentation" ON)
 add_library(AID51Lab1Core STATIC
+    Audio/AudioEngine.cpp
     Jobs/JobSystem.cpp Resources/AssetLoader.cpp Resources/ResourceManager.cpp
     Rendering/Material.cpp Rendering/RenderPreparation.cpp Core/RuntimeOptions.cpp Profiling/Benchmark.cpp Resources/SceneLoader.cpp)
 target_link_libraries(AID51Lab1Core PUBLIC Threads::Threads)
@@ -50,6 +51,9 @@ set(SOURCES
     # Core
     Core/Application.cpp
     Core/Timer.cpp
+    Audio/AudioScene.cpp
+    Audio/AudioTest.cpp
+    Audio/XAudioOutput.cpp
     Scripting/ScriptSystem.cpp
     
     # ECS
@@ -111,6 +115,8 @@ set(HEADERS
     Editor/EditorGUI.h
     Resources/ResourceCatalog.h
     Resources/CreateSceneEntity.h
+    Audio/AudioEngine.h
+    Audio/AudioScene.h
     Scripting/ScriptSystem.h
     
     # Events
@@ -178,6 +184,8 @@ target_link_libraries(${PROJECT_NAME}
     d3d12.lib
     dxgi.lib
     d3dcompiler.lib
+    xaudio2.lib
+    ole32.lib
     shell32.lib
 )
 

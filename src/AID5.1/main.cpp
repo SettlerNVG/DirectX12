@@ -7,6 +7,8 @@
 #include <vector>
 #include <stdexcept>
 
+void RunAudioTest();
+
 int WINAPI WinMain(
     _In_ HINSTANCE hInstance,
     _In_opt_ HINSTANCE hPrevInstance,
@@ -36,7 +38,11 @@ int WINAPI WinMain(
         LocalFree(wideArgs);
         automated = std::find(args.begin(), args.end(), "--benchmark-output") != args.end()
             || std::find(args.begin(), args.end(), "--quit-frame") != args.end();
-        if (args.size() == 1 && args.front() == "--render-test") {
+        if (args.size() == 1 && args.front() == "--audio-test") {
+            automated = true;
+            RunAudioTest();
+            LOG_INFO("Audio test passed");
+        } else if (args.size() == 1 && args.front() == "--render-test") {
             automated = true;
             D3D12Adapter::RunRenderTest();
             LOG_INFO("Offscreen render test passed");

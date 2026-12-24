@@ -59,6 +59,8 @@ inline Entity CreateSceneEntity(World& world, const SceneEntityData& source) {
             camera.isActive = c.active;
             world.AddComponent(entity, camera);
         }
+        if (source.emitter) world.AddComponent(entity, *source.emitter);
+        if (source.audioGate) world.AddComponent(entity, AudioGate{});
         if (!source.scripts.empty()) world.AddComponent(entity, source.scripts);
     } catch (...) {
         world.DestroyEntity(entity);

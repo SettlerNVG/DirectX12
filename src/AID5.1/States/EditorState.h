@@ -60,6 +60,7 @@ private:
     // Редактор
     std::unique_ptr<EditorGUI> m_editorGUI;
     std::unique_ptr<ScriptSystem> m_scripts;
+    std::unique_ptr<AudioScene> m_audio;
     
     // Менеджер ввода (singleton)
     InputManager* m_inputManager;

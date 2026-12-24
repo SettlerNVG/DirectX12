@@ -1,0 +1,20 @@
+{
+  "scene": "Audio Station",
+  "entities": [
+    {"id": 1, "tag": "Listener", "transform": {"position": [0, 1.5, -7]}, "camera": {}},
+    {"id": 2, "tag": "Rain", "transform": {},
+     "audio": {"path": "Rain.wav", "bus": "ambience", "streaming": true, "loop": true, "spatial": false, "priority": 3}},
+    {"id": 3, "tag": "Beacon", "transform": {"position": [1.5, 1.5, 2]},
+     "meshRenderer": {"primitiveType": 2, "color": [0.2, 0.85, 1, 1], "materialAssetPath": "../Materials/Unlit.mat"},
+     "audio": {"path": "Beacon.wav", "action": "pulse", "priority": 2}},
+    {"id": 4, "tag": "Gate", "transform": {"position": [0, 1.5, -1], "scale": [2.4, 3, 0.25]},
+     "meshRenderer": {"primitiveType": 2, "color": [0.95, 0.55, 0.18, 1]}, "audioGate": true,
+     "audio": {"path": "Latch.wav", "action": "gate", "priority": 2, "spatial": false}},
+    {"id": 5, "tag": "Floor", "transform": {"position": [0, -0.1, 0], "scale": [20, 0.2, 20]},
+     "meshRenderer": {"primitiveType": 2, "color": [0.24, 0.27, 0.34, 1]}},
+    {"id": 6, "tag": "Left marker", "transform": {"position": [-5, 1, 2], "scale": [0.15, 2, 0.15]},
+     "meshRenderer": {"primitiveType": 2, "color": [0.55, 0.62, 0.76, 1]}},
+    {"id": 7, "tag": "Right marker", "transform": {"position": [5, 1, 2], "scale": [0.15, 2, 0.15]},
+     "meshRenderer": {"primitiveType": 2, "color": [0.55, 0.62, 0.76, 1]}}
+  ]
+}

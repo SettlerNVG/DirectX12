@@ -401,6 +401,7 @@ void EditorGUI::Update(World* world, float deltaTime) {
     }
     CreateLabPanel();
     CreateScriptPanel(world);
+    if (m_audio) CreateAudioPanel(*world);
     if (m_showAssetBrowser) {
         CreateAssetBrowser(world);
     }
@@ -448,6 +449,11 @@ void EditorGUI::CreateMainMenuBar(World* world) {
     if (!ImGui::BeginMainMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("New Level", nullptr, false, !m_isPlayMode)) NewScene(world);
+        if (ImGui::MenuItem("Open Audio Demo", nullptr, false, m_audio && CanEditScene())) {
+            const auto path = std::filesystem::exists("Assets/Audio/Showcase.json") ?
+                "Assets/Audio/Showcase.json" : "src/AID5.1/Assets/Audio/Showcase.json";
+            LoadScene(world, path);
+        }
         if (ImGui::MenuItem("Open Materials Demo", nullptr, false, CanEditScene())) {
             const auto path = std::filesystem::exists("Assets/Materials/Showcase.json") ?
                 "Assets/Materials/Showcase.json" : "src/AID5.1/Assets/Materials/Showcase.json";
@@ -528,6 +534,7 @@ void EditorGUI::CreateDockSpace() {
         ImGui::DockBuilderDockWindow("Lab 1 - Job System", bottom);
         ImGui::DockBuilderDockWindow("Lab 2 - Scripting", bottom);
         if (m_labInteractive) ImGui::DockBuilderDockWindow("Lab 3 - Materials", bottom);
+        if (m_audio) ImGui::DockBuilderDockWindow("Lab 4 - Audio", bottom);
         ImGui::DockBuilderFinish(workspace);
     }
     ImGui::DockSpace(workspace, ImVec2(0, 0), flags);
@@ -1380,6 +1387,7 @@ void EditorGUI::CreateToolbar(World* world) {
             if (m_isPlayMode) StopPlay();
             else if (!m_scripts || m_scripts->Start(*world)) {
                 m_isPlayMode = true;
+                if (m_audio && !world->GetEntitiesWith<AudioEmitter>().empty()) StartAudio();
                 LOG_INFO("Switched to Play mode");
             }
         }
@@ -1560,6 +1568,7 @@ void EditorGUI::FrameSelection(World* world) {
 
 void EditorGUI::StopPlay() {
     if (!m_isPlayMode) return;
+    if (m_audio && m_audio->Active()) m_audio->Stop();
     if (m_scripts) m_scripts->Stop();
     ClearSelection();
     m_isPlayMode = false;
@@ -1738,6 +1747,17 @@ void EditorGUI::SaveScene(World* world, const char* path) {
             WriteVec3(file, transform->scale);
             file << " }";
         }
+        if (const auto* emitter = world->GetComponent<AudioEmitter>(entity)) {
+            const auto& sound = emitter->sound;
+            const char* action = emitter->action == AudioEmitter::Action::Pulse ? "pulse" :
+                emitter->action == AudioEmitter::Action::Gate ? "gate" : "start";
+            const nlohmann::json data = {{"path", sound.path}, {"action", action},
+                {"bus", sound.bus == AudioBus::Ambience ? "ambience" : "sfx"},
+                {"streaming", sound.streaming}, {"loop", sound.loop}, {"spatial", sound.spatial},
+                {"gain", sound.gain}, {"priority", sound.priority}};
+            file << ",\n      \"audio\": " << data.dump();
+        }
+        if (world->GetComponent<AudioGate>(entity)) file << ",\n      \"audioGate\": true";
         if (auto* mesh = world->GetComponent<MeshRenderer>(entity)) {
             file << ",\n      \"meshRenderer\": { \"primitiveType\": " << static_cast<int>(mesh->primitiveType)
                  << ", \"visible\": " << (mesh->visible ? "true" : "false")
@@ -1966,6 +1986,8 @@ void EditorGUI::PumpSceneLoad(World* world) {
         m_buildWorld->AddComponent(camera, transform); m_buildWorld->AddComponent(camera, component); m_buildWorld->AddComponent(camera, Tag("Editor Camera"));
     }
     m_sceneName = m_sceneDocument->name;
+    if (m_audio && std::any_of(entities.begin(), entities.end(), [](const auto& e) { return e.emitter.has_value(); }))
+        ImGui::SetWindowFocus("Lab 4 - Audio");
     world->SwapScene(*m_buildWorld);
     ClearEditHistory();
     ClearSelection();
@@ -1979,6 +2001,68 @@ void EditorGUI::PumpSceneLoad(World* world) {
     }
     RetireScene(std::move(m_buildWorld)); m_sceneDocument.reset(); m_sceneIds.clear();
     LOG_INFO("Scene finalized on main thread");
+}
+
+void EditorGUI::StartAudio() {
+    m_audioError.clear();
+    if (m_audio->engine.Ready()) return;
+    try {
+        m_audio->engine.Initialize(CreateAudioOutput());
+    } catch (const std::exception& e) {
+        m_audioError = e.what();
+        LOG_ERROR(m_audioError);
+    }
+}
+
+void EditorGUI::CreateAudioPanel(World& world) {
+    if (ImGui::Begin("Lab 4 - Audio")) {
+        auto& engine = m_audio->engine;
+        const auto& stats = engine.Stats();
+        if (!m_audio->Active()) ImGui::TextDisabled("File > Open Audio Demo, then Play");
+        else {
+            ImGui::Text("Arrows: move beacon | Space: pulse | G: gate %s", m_audio->GateOpen() ? "open" : "closed");
+            ImGui::TextDisabled("Hold RMB in viewport + WASD to move listener");
+        }
+        ImGui::Text("Voices: %zu / %zu | Clips: %zu | Streams: %zu | Jobs: %zu",
+            stats.voices, AudioEngine::VoiceLimit, stats.clips, stats.streams, stats.pending);
+        ImGui::Text("Mix: %.3f ms/block | Peak: %.2f | Blocked: %zu | Duck: %.2f",
+            stats.mixMs, stats.peak, stats.blocked, stats.duckGain);
+        ImGui::Text("Stream: %.1f s | Buffered: %zu frames | Underruns: %zu | Output gaps: %zu",
+            stats.streamSeconds, stats.bufferedFrames, stats.underruns, stats.outputStarvations);
+        ImGui::Text("Rejected: %zu | Replaced: %zu", stats.rejected, stats.stolen);
+        for (auto bus : {AudioBus::Ambience, AudioBus::Sfx}) {
+            float volume = engine.Volume(bus);
+            ImGui::SetNextItemWidth(160);
+            if (ImGui::SliderFloat(bus == AudioBus::Ambience ? "Ambience" : "SFX", &volume, 0, 1, "%.2f",
+                ImGuiSliderFlags_AlwaysClamp)) engine.SetVolume(bus, volume);
+            if (bus == AudioBus::Ambience) ImGui::SameLine();
+        }
+        ImGui::Checkbox("Low pass", &m_lowPass);
+        ImGui::SameLine();
+        ImGui::Checkbox("Echo", &m_echo);
+        ImGui::SameLine();
+        ImGui::Checkbox("Ducking", &m_ducking);
+        ImGui::SameLine();
+        ImGui::Checkbox("Occlusion", &m_occlusion);
+        engine.SetEffects(m_lowPass, m_echo, m_ducking, m_occlusion);
+        if (m_audio->Active()) {
+            if (ImGui::Button("Restart audio")) {
+                m_audio->Stop();
+                StartAudio();
+            }
+            if (m_audio->Beacon()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Stop beacon")) engine.StopOwner(m_audio->Beacon());
+                ImGui::SameLine();
+                if (ImGui::Button("Stress voices")) m_audio->Stress(world);
+                ImGui::SameLine();
+                if (ImGui::Button("Remove beacon")) m_audio->RemoveBeacon(world);
+            }
+        }
+        const auto& error = m_audioError.empty() ? engine.Error() : m_audioError;
+        if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
+    }
+    ImGui::End();
 }
 
 void EditorGUI::CreateLabPanel() {

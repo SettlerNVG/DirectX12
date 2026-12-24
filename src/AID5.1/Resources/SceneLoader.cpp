@@ -136,6 +136,29 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
             if (!entity.transform) entity.transform = SceneTransform{};
             entity.camera = camera; document.hasCamera |= camera.active;
         }
+        if (object.contains("audio")) {
+            const auto& audio = object.at("audio");
+            auto& emitter = entity.emitter.emplace();
+            auto& sound = emitter.sound;
+            sound.path = resourcePath(audio, "path");
+            sound.loop = audio.value("loop", false);
+            sound.spatial = audio.value("spatial", true);
+            sound.streaming = audio.value("streaming", false);
+            sound.gain = Number(audio, "gain", 1);
+            sound.priority = audio.value("priority", 1);
+            const auto bus = audio.value("bus", "sfx");
+            if (bus == "ambience") sound.bus = AudioBus::Ambience;
+            else if (bus != "sfx") throw std::runtime_error("Unknown audio bus: " + bus);
+            const auto action = audio.value("action", "start");
+            if (action == "pulse") emitter.action = AudioEmitter::Action::Pulse;
+            else if (action == "gate") emitter.action = AudioEmitter::Action::Gate;
+            else if (action != "start") throw std::runtime_error("Unknown audio action: " + action);
+            if (!entity.transform || sound.path.empty() || sound.path.find('\0') != std::string::npos ||
+                sound.gain < 0 || sound.gain > 1 || sound.priority < 0 || sound.priority > 3)
+                throw std::runtime_error("Invalid audio emitter: " + entity.tag);
+        }
+        entity.audioGate = object.value("audioGate", false);
+        if (entity.audioGate && !entity.transform) throw std::runtime_error("Audio gate requires a transform");
         if (object.contains("hierarchy")) entity.parent = object.at("hierarchy").value("parent", 0u);
         if (const auto scripts = object.find("scripts"); scripts != object.end()) {
             if (!scripts->is_array() || object.contains("script")) throw std::runtime_error("Invalid scripts array");

@@ -26,6 +26,7 @@ void CameraSystem::Update(World* world, float deltaTime) {
         ShowCursor(TRUE);
     }
     // Получаем все сущности с Transform и Camera
+    m_activeCamera = NULL_ENTITY;
     auto entities = world->GetEntitiesWith<Transform, Camera>();
     
     for (Entity entity : entities) {
@@ -36,6 +37,7 @@ void CameraSystem::Update(World* world, float deltaTime) {
         }
         
         // Обработка ввода
+        m_activeCamera = entity;
         if (navigate) HandleInput(world, entity, deltaTime);
         
         // Обновление матриц View и Projection

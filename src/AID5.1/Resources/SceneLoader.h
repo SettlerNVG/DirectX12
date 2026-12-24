@@ -1,5 +1,6 @@
 #pragma once
 #include "AssetData.h"
+#include "../Audio/AudioScene.h"
 #include "../Rendering/Material.h"
 #include "../Components/ScriptBehavior.h"
 #include <optional>
@@ -24,6 +25,8 @@ struct SceneEntityData {
     std::optional<SceneCollider> collider;
     std::optional<SceneCamera> camera;
     ScriptBehaviors scripts;
+    std::optional<AudioEmitter> emitter;
+    bool audioGate = false;
 };
 struct SceneDocument {
     std::vector<SceneEntityData> entities;
