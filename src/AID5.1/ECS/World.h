@@ -5,8 +5,10 @@
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <typeindex>
 #include <any>
+#include <utility>
 
 // Центральный реестр сущностей и компонентов
 class World {
@@ -18,6 +20,16 @@ public:
     Entity CreateEntity();
     void DestroyEntity(Entity entity);
     bool IsEntityValid(Entity entity) const;
+
+    struct RemovedEntity {
+        Entity id;
+        size_t index;
+        std::vector<std::pair<std::type_index, std::any>> components;
+        std::optional<size_t> indexInParent;
+        std::vector<Entity> detachedChildren;
+    };
+    RemovedEntity ExtractEntity(Entity entity);
+    void RestoreEntity(const RemovedEntity& entity);
     
     // Управление компонентами
     template<typename T>
@@ -41,6 +53,7 @@ public:
     
     // Получение всех сущностей
     const std::vector<Entity>& GetAllEntities() const { return m_entities; }
+    uint64_t GetSceneGeneration() const { return m_sceneGeneration; }
     
     // Управление системами
     void AddSystem(std::unique_ptr<System> system);
@@ -51,9 +64,12 @@ public:
     
     // Очистка всего мира
     void Clear();
+    void SwapScene(World& other);
+    void CopySceneTo(World& other) const;
 
 private:
     Entity m_nextEntityId;
+    uint64_t m_sceneGeneration = 0;
     std::vector<Entity> m_entities;
     
     // Хранилище компонентов: тип компонента -> (entity -> компонент)

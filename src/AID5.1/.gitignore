@@ -37,6 +37,8 @@ cmake-build-*/
 *.la
 *.a
 *.lib
+!ThirdParty/python311/lib/python311.lib
+!ScriptAssets/models/*.obj
 
 # Executables
 *.exe

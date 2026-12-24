@@ -1,16 +1,50 @@
-# AID5.1 - WYSIWYG Editor with Dear ImGui
+# AID Studio — редактор AID5.1
 
 ## Описание
 AID5.1 - это WYSIWYG (What You See Is What You Get) редактор, построенный на базе Dear ImGui и DirectX 12. Проект представляет собой полнофункциональный редактор сцен с поддержкой Entity-Component-System (ECS), физики, рендеринга и интуитивного пользовательского интерфейса.
 
+[ЛР 1 — Job System](../../../LAB1.md) · [ЛР 2 — Скриптинг](../../../LAB2.md)
+
+При обычном запуске открывается **Relay Station**, демонстрационный уровень с роботом, шлюзом, ключ-картой и ловушкой. Десять OBJ-моделей лежат в [ScriptAssets/models](ScriptAssets/models). Они загружаются через Job System, рисуются цветными вершинами и получают освещение в DirectX 12.
+
+## Карта подсистем
+
+```mermaid
+flowchart TD
+    App["WinMain → Application"] --> State["StateManager → EditorState"]
+    App --> Jobs["JobSystem: Streaming и Compute"]
+    App --> Assets["ResourceManager"]
+    App --> DX["D3D12Adapter"]
+    State --> World["World: сущности и компоненты"]
+    State --> GUI["EditorGUI / Dear ImGui"]
+    State --> Render["RenderSystem"]
+    State --> Scripts["ScriptSystem / CPython"]
+    State --> Physics["PhysicsSystem"]
+    GUI --> World
+    GUI --> Jobs
+    Physics --> World
+    Scripts --> World
+    Scripts --> Jobs
+    Render --> World
+    Render --> Assets
+    Render --> Jobs
+    Render --> DX
+    Assets --> Jobs
+    Assets --> DX
+    Scripts --> Data["ScriptAssets: Python и JSON-префабы"]
+    GUI --> Data
+```
+
+Стрелки показывают вызовы и зависимости. `Application` владеет рендер-адаптером, менеджером ресурсов и Job System. `EditorState` владеет миром и игровыми системами. Редактор вызывает те же системы отрисовки, которые рисуют сцену в Play. В Python остаются правила Relay Station, а C++ предоставляет ECS, ввод, запросы к миру и создание объектов.
+
 ## Основные возможности
 
 ### 🎨 Редактор интерфейса
-- **Scene Hierarchy** - иерархия объектов сцены с возможностью выбора
-- **Inspector** - детальное редактирование свойств выбранного объекта
+- **Outliner** — поиск и выбор сущностей сцены
+- **Details** — свойства выбранной сущности, модель, текстура и поля поведения
 - **Viewport** - 3D окно просмотра сцены
 - **Statistics** - статистика производительности и сцены
-- **Asset Browser** - браузер ресурсов проекта
+- **Content Browser** — поиск ресурсов проекта. Двойной щелчок по мешу или текстуре назначает ресурс выбранной сущности с Mesh Renderer.
 - **Console** - консоль вывода логов и команд
 - **Toolbar** - панель инструментов с режимами Play/Edit
 
@@ -94,7 +128,7 @@ vcpkg install imguizmo:x64-windows
 ## Управление
 
 ### Камера (в режиме Edit)
-- **WASD** - перемещение
+- **ПКМ + WASD** — перемещение камеры, **Q/E** — движение вниз и вверх
 - **Мышь** - поворот камеры (зажать правую кнопку)
 - **Shift** - ускорение движения
 - **Ctrl** - замедление движения
@@ -106,9 +140,14 @@ vcpkg install imguizmo:x64-windows
 - **R** - переключение World/Local
 
 ### Интерфейс
-- **Space** - Play/Stop режим
-- **F** - фокус на выбранном объекте
-- **Delete** - удалить выбранный объект
+- **Play** запускает сцену, **Stop** и **Esc** возвращают в режим редактирования
+- **F** приближает камеру к выбранной сущности
+- **ЛКМ в 3D-виде** выделяет ближайший видимый объект. Щелчок по фону снимает выделение.
+- **Delete** или **Edit → Delete Selection** удаляет выбранную сущность
+- **Ctrl+Z** отменяет правку сцены. **Ctrl+Y** и **Ctrl+Shift+Z** повторяют её.
+- В Edit сохраняются до 64 правок. При открытии или создании другого уровня история очищается.
+- **Open Demo** заново открывает демонстрационный уровень
+- **Window → Reset Layout** восстанавливает раскладку панелей
 
 ## Архитектура проекта
 

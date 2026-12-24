@@ -64,15 +64,16 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_WINDOWS;IMGUI_IMPL_WIN32_DISABLE_GAMEPAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>_DEBUG;_WINDOWS;NOMINMAX;TRACY_ENABLE;TRACY_ON_DEMAND;TRACY_NO_SYSTEM_TRACING;TRACY_NO_SAMPLING;IMGUI_IMPL_WIN32_DISABLE_GAMEPAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)vcpkg_installed\x64-windows\x64-windows\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)ThirdParty\python311\include;$(ProjectDir)ThirdParty\pybind11\include;$(ProjectDir)vcpkg_installed\x64-windows\x64-windows\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>imguid.lib;imguizmo.lib;d3d12.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>imguid.lib;imguizmo.lib;d3d12.lib;dxgi.lib;d3dcompiler.lib;shell32.lib;ws2_32.lib;dbghelp.lib;$(ProjectDir)ThirdParty\python311\lib\python311.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(ProjectDir)vcpkg_installed\x64-windows\x64-windows\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
@@ -83,23 +84,33 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;_WINDOWS;IMGUI_IMPL_WIN32_DISABLE_GAMEPAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>NDEBUG;_WINDOWS;NOMINMAX;TRACY_ENABLE;TRACY_ON_DEMAND;TRACY_NO_SYSTEM_TRACING;TRACY_NO_SAMPLING;IMGUI_IMPL_WIN32_DISABLE_GAMEPAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)vcpkg_installed\x64-windows\x64-windows\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)ThirdParty\python311\include;$(ProjectDir)ThirdParty\pybind11\include;$(ProjectDir)vcpkg_installed\x64-windows\x64-windows\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>imgui.lib;imguizmo.lib;d3d12.lib;dxgi.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>imgui.lib;imguizmo.lib;d3d12.lib;dxgi.lib;d3dcompiler.lib;shell32.lib;ws2_32.lib;dbghelp.lib;$(ProjectDir)ThirdParty\python311\lib\python311.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(ProjectDir)vcpkg_installed\x64-windows\x64-windows\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Core\Application.cpp" />
+    <ClCompile Include="Scripting\ScriptSystem.cpp" />
     <ClCompile Include="Core\Timer.cpp" />
+    <ClCompile Include="Core\RuntimeOptions.cpp" />
+    <ClCompile Include="Jobs\JobSystem.cpp" />
+    <ClCompile Include="Resources\AssetLoader.cpp" />
+    <ClCompile Include="Resources\ResourceManager.cpp" />
+    <ClCompile Include="Resources\SceneLoader.cpp" />
+    <ClCompile Include="Rendering\RenderPreparation.cpp" />
+    <ClCompile Include="Profiling\Benchmark.cpp" />
+    <ClCompile Include="ThirdParty\tracy\public\TracyClient.cpp" />
     <ClCompile Include="ECS\World.cpp" />
     <ClCompile Include="Editor\EditorGUI.cpp" />
     <ClCompile Include="Input\InputManager.cpp" />
@@ -121,6 +132,9 @@
   <ItemGroup>
     <ClInclude Include="Components\Camera.h" />
     <ClInclude Include="Components\Collider.h" />
+    <ClInclude Include="Components\ScriptBehavior.h" />
+    <ClInclude Include="Scripting\ScriptSystem.h" />
+    <ClInclude Include="Resources\CreateSceneEntity.h" />
     <ClInclude Include="Components\Hierarchy.h" />
     <ClInclude Include="Components\MeshRenderer.h" />
     <ClInclude Include="Components\Rigidbody.h" />
@@ -128,6 +142,14 @@
     <ClInclude Include="Components\Transform.h" />
     <ClInclude Include="Core\Application.h" />
     <ClInclude Include="Core\Timer.h" />
+    <ClInclude Include="Core\RuntimeOptions.h" />
+    <ClInclude Include="Jobs\JobSystem.h" />
+    <ClInclude Include="Resources\AssetData.h" />
+    <ClInclude Include="Resources\ResourceManager.h" />
+    <ClInclude Include="Resources\SceneLoader.h" />
+    <ClInclude Include="Rendering\RenderPreparation.h" />
+    <ClInclude Include="Profiling\Profiler.h" />
+    <ClInclude Include="Profiling\Benchmark.h" />
     <ClInclude Include="ECS\Component.h" />
     <ClInclude Include="ECS\Entity.h" />
     <ClInclude Include="ECS\System.h" />
@@ -139,6 +161,7 @@
     <ClInclude Include="Physics\PhysicsSystem.h" />
     <ClInclude Include="Rendering\D3D12Adapter.h" />
     <ClInclude Include="Rendering\RenderAdapter.h" />
+    <ClInclude Include="Rendering\PrimitiveGeometry.h" />
     <ClInclude Include="Resources\ResourceCatalog.h" />
     <ClInclude Include="States\EditorState.h" />
     <ClInclude Include="States\GameplayState.h" />
@@ -155,4 +178,11 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <Target Name="DeployScripting" AfterTargets="Build">
+    <Exec Command="tar.exe -xf &quot;$(ProjectDir)ThirdParty\python311\python-3.11.9-embed-amd64.zip&quot; -C &quot;$(TargetDir).&quot;" />
+    <ItemGroup>
+      <ScriptingAsset Include="$(ProjectDir)ScriptAssets\**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ScriptingAsset)" DestinationFiles="@(ScriptingAsset->'$(TargetDir)ScriptAssets\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

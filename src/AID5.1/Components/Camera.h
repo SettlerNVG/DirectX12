@@ -48,7 +48,7 @@ struct Camera {
     // Получить направление вправо
     DirectX::XMVECTOR GetRight() const {
         using namespace DirectX;
-        return XMVectorSet(cosf(yaw + XM_PIDIV2), 0.0f, sinf(yaw + XM_PIDIV2), 0.0f);
+        return XMVectorSet(sinf(yaw), 0.0f, -cosf(yaw), 0.0f);
     }
     
     // Получить направление вверх

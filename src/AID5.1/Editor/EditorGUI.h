@@ -7,10 +7,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <functional>
+#include <unordered_map>
+#include "../Jobs/JobSystem.h"
+#include "../Resources/ResourceManager.h"
+#include "../Resources/SceneLoader.h"
 
 // Forward declarations
 class World;
 class RenderAdapter;
+class RenderSystem;
+class ScriptSystem;
 struct ImGui_ImplDX12_InitInfo;
 
 // Главный класс редактора ImGui
@@ -37,14 +44,22 @@ public:
     
     // Режимы редактора
     bool IsPlayMode() const { return m_isPlayMode; }
-    void SetPlayMode(bool playMode) { m_isPlayMode = playMode; }
+    void StopPlay();
+    void SetScripting(ScriptSystem& scripts) { m_scripts = &scripts; }
     bool HasViewportRect() const { return m_viewportWidth > 1.0f && m_viewportHeight > 1.0f; }
+    bool IsViewportHovered() const { return m_viewportHovered; }
     float GetViewportX() const { return m_viewportRenderX; }
     float GetViewportY() const { return m_viewportRenderY; }
     float GetViewportWidth() const { return m_viewportWidth; }
     float GetViewportHeight() const { return m_viewportHeight; }
     float GetViewportAspectRatio() const { return HasViewportRect() ? (m_viewportWidth / m_viewportHeight) : (800.0f / 600.0f); }
     void SetRuntimeStats(int renderedObjects, int activeCollisions);
+    void SetLabServices(JobSystem* jobs, ResourceManager* resources, RenderSystem* renderSystem, bool interactive);
+    void SetDemoActions(std::function<void()> load, std::function<void(size_t)> scene) { m_loadDemo = std::move(load); m_createScene = std::move(scene); }
+    void ClearSelection() { m_hasSelectedEntity = false; m_selectedEntity = 0; }
+    void ClearEditHistory();
+    void CancelBackgroundWork();
+    void OpenShowcase(World* world);
     
     // Gizmo операции
     enum class GizmoOperation {
@@ -67,20 +82,52 @@ private:
     
     // Создание панелей
     void CreateSceneHierarchy(World* world);
+    void CreateScriptAssets();
+    void DragScript(const ScriptBehavior& asset);
+    void HandleScriptOpen(const std::string& file);
+    void CreateScriptInspector(World& world);
+    void AcceptScriptDrop(World& world, uint32_t entity);
+    void ChangeScripts(World& world, uint32_t entity, ScriptBehaviors bindings);
     void CreateInspector(World* world);
     void CreateViewport(World* world);
     void CreateStatistics(World* world, float deltaTime);
-    void CreateToolbar();
-    void CreateAssetBrowser();
+    void CreateToolbar(World* world);
+    void CreateAssetBrowser(World* world);
+    void CreateScriptFolder(bool& open);
     void CreateConsole();
+    void CreateLabPanel();
+    void CreateScriptPanel(World* world);
+    void PumpSceneLoad(World* world);
+    void RetireScene(std::unique_ptr<World> world);
     
     // Gizmo манипуляторы
     void HandleGizmo(World* world);
-    void DrawGizmo(World* world, uint32_t entity);
+    void HandleEditShortcuts(World* world);
+    bool DrawGizmo(World* world, uint32_t entity);
+    void FrameSelection(World* world);
     void CreatePrimitive(World* world, int primitiveType, const char* name);
     void SaveScene(World* world, const char* path);
     void LoadScene(World* world, const char* path);
     void NewScene(World* world);
+
+    struct SceneEdit {
+        uint32_t entity;
+        std::function<void(World&)> toggle;
+    };
+    static constexpr size_t EditHistoryLimit = 64;
+    bool CanEditScene() const;
+    void RecordEdit(SceneEdit edit);
+    void RecordEntityEdit(World& world, uint32_t entity, bool remove);
+    void DeleteSelection(World* world);
+    void UndoEdit(World* world);
+    void RedoEdit(World* world);
+    void ApplyEdit(World* world, size_t index);
+    template<typename Component>
+    void RecordComponentEdit(const Component& component, uint32_t control = 0);
+    template<typename Component>
+    void RecordInspectorEdit(const Component& component);
+    template<typename Component, typename Value, typename Widget>
+    void EditInspectorValue(const Component& component, Value& field, Widget widget);
     static void AllocateImGuiSrvDescriptor(ImGui_ImplDX12_InitInfo* info,
                                            D3D12_CPU_DESCRIPTOR_HANDLE* outCpuHandle,
                                            D3D12_GPU_DESCRIPTOR_HANDLE* outGpuHandle);
@@ -91,9 +138,15 @@ private:
     // Выбранная сущность
     uint32_t m_selectedEntity;
     bool m_hasSelectedEntity;
+    std::vector<SceneEdit> m_editHistory;
+    size_t m_editCursor = 0;
+    uint32_t m_editControl = 0;
+    uint32_t m_gizmoEditEntity = 0;
     
     // Режим редактора
     bool m_isPlayMode;
+    std::string m_sceneName = "Sandbox";
+    bool m_resetLayout = false;
     
     // Gizmo настройки
     GizmoOperation m_gizmoOperation;
@@ -142,4 +195,23 @@ private:
     
     // Ссылка на рендер адаптер
     RenderAdapter* m_renderer;
+    JobSystem* m_jobs = nullptr;
+    ResourceManager* m_resources = nullptr;
+    RenderSystem* m_renderSystem = nullptr;
+    ScriptSystem* m_scripts = nullptr;
+    bool m_labInteractive = true;
+    std::function<void()> m_loadDemo;
+    std::function<void(size_t)> m_createScene;
+    struct SceneMailbox {
+        std::mutex mutex;
+        std::atomic<bool> cancelled{false};
+        std::unique_ptr<SceneDocument> document;
+        std::string error;
+    };
+    std::shared_ptr<SceneMailbox> m_sceneMailbox;
+    JobGroup m_sceneLoad, m_sceneCleanup;
+    std::unique_ptr<SceneDocument> m_sceneDocument;
+    std::unique_ptr<World> m_buildWorld;
+    std::unordered_map<uint32_t, uint32_t> m_sceneIds;
+    size_t m_sceneCursor = 0, m_hierarchyCursor = 0;
 };

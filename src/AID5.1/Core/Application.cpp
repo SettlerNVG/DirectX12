@@ -1,24 +1,33 @@
 #include "Application.h"
+#include <stdexcept>
 #include "../Rendering/D3D12Adapter.h"
 #include "../States/EditorState.h"
 #include "../Input/InputManager.h"
 #include "../Utils/Logger.h"
+#include "../Resources/ResourceCatalog.h"
+#include "../Profiling/Profiler.h"
+#include <chrono>
+#include <filesystem>
 #include <sstream>
 #include <iostream>
 #include <stdio.h>
 
-Application::Application()
+Application::Application(RuntimeOptions options)
     : m_hwnd(nullptr)
     , m_width(800)
     , m_height(600)
-    , m_isRunning(false) {
+    , m_isRunning(false), m_options(std::move(options)) {
 }
 
 Application::~Application() {
-    Shutdown();
+    try { Shutdown(); }
+    catch (const std::exception& e) { LOG_ERROR(std::string("Application teardown: ") + e.what()); }
 }
 
 bool Application::Initialize(HINSTANCE hInstance, int width, int height) {
+    NameProfileThread("Main");
+    if (!m_options.projectRoot.empty()) std::filesystem::current_path(std::filesystem::u8path(m_options.projectRoot));
+    if (!m_options.benchmarkOutput.empty()) Logger::GetInstance().EnableConsoleOutput(false);
     // Создаем консольное окно для логов
     AllocConsole();
     SetConsoleTitleW(L"Game Engine - Console Logs");
@@ -36,11 +45,24 @@ bool Application::Initialize(HINSTANCE hInstance, int width, int height) {
     
     // Создание адаптера рендеринга
     m_renderer = std::make_unique<D3D12Adapter>();
-    if (!m_renderer->Initialize(m_hwnd, width, height)) {
+    RECT client{};
+    GetClientRect(m_hwnd, &client);
+    m_width = client.right;
+    m_height = client.bottom;
+    if (!m_renderer->Initialize(m_hwnd, m_width, m_height)) {
         LOG_ERROR("Failed to initialize renderer");
         return false;
     }
     
+    m_renderer->SetVSync(m_options.vsync);
+    m_jobs = std::make_unique<JobSystem>(JobSystem::Config{m_options.workers, m_options.streamingWorkers});
+    m_options.workers = m_jobs->GetStats().computeWorkers;
+    auto* uploader = dynamic_cast<ResourceUploader*>(m_renderer.get());
+    if (!uploader) throw std::runtime_error("Renderer does not support resource uploads");
+    m_resources = std::make_unique<ResourceManager>(*m_jobs, *uploader);
+    m_resources->SetSynchronous(m_options.baseline);
+    m_benchmark = std::make_unique<BenchmarkRecorder>(m_options);
+
     // Создание ECS World - теперь управляется EditorState
     // m_world = std::make_unique<World>();
     // LOG_INFO("ECS World created");
@@ -50,7 +72,7 @@ bool Application::Initialize(HINSTANCE hInstance, int width, int height) {
     
     // Создание и регистрация EditorState
     auto editorState = std::make_unique<EditorState>();
-    if (!editorState->Initialize(m_hwnd, m_renderer.get())) {
+    if (!editorState->Initialize(m_hwnd, m_renderer.get(), m_jobs.get(), m_resources.get(), m_options)) {
         LOG_ERROR("Failed to initialize EditorState");
         return false;
     }
@@ -75,20 +97,55 @@ bool Application::Initialize(HINSTANCE hInstance, int width, int height) {
 
 void Application::Run() {
     LOG_INFO("Starting main game loop");
+    const auto loopStart = std::chrono::steady_clock::now();
     
     while (m_isRunning) {
+        ZoneScopedN("Frame");
+        const auto frameStart = std::chrono::steady_clock::now();
         ProcessMessages();
+        if (!m_isRunning) break;
+        if (IsIconic(m_hwnd)) {
+            WaitMessage();
+            m_timer.Tick();
+            continue;
+        }
+        RECT client{};
+        GetClientRect(m_hwnd, &client);
+        if (client.right > 0 && client.bottom > 0 && (m_width != client.right || m_height != client.bottom)) {
+            m_renderer->Resize(client.right, client.bottom);
+            m_width = client.right;
+            m_height = client.bottom;
+        }
         
         m_timer.Tick();
         float deltaTime = m_timer.GetDeltaTime();
         
+        const auto updateStart = std::chrono::steady_clock::now();
         Update(deltaTime);
+        const auto renderStart = std::chrono::steady_clock::now();
         Render();
+        const auto frameEnd = std::chrono::steady_clock::now();
+        auto ms = [](auto first, auto last) { return std::chrono::duration<double, std::milli>(last - first).count(); };
+        FrameSample sample;
+        sample.frame = m_frameNumber++; sample.frameMs = ms(frameStart, frameEnd);
+        sample.elapsedMs = ms(loopStart, frameStart);
+        sample.updateMs = ms(updateStart, renderStart); sample.renderMs = ms(renderStart, frameEnd);
+        if (auto* state = dynamic_cast<EditorState*>(m_stateManager->GetCurrentState())) {
+            sample.prepareMs = state->GetPrepareMs(); sample.snapshotMs = state->GetSnapshotMs(); sample.submitMs = state->GetSubmitMs();
+        }
+        const auto resources = m_resources->GetStats(); const auto jobs = m_jobs->GetStats();
+        sample.pumpMs = resources.pumpMs; sample.queuedJobs = jobs.queued; sample.activeJobs = jobs.active;
+        sample.pendingResources = resources.queued + resources.loading + resources.cpuReady + resources.uploading;
+        sample.readyResources = resources.ready; sample.failedResources = resources.failed;
+        TracyPlot("Jobs.Queued", static_cast<int64_t>(jobs.queued)); TracyPlot("Jobs.Active", static_cast<int64_t>(jobs.active));
+        if (m_benchmark->Record(sample)) Quit();
+        if (m_options.quitFrame && m_frameNumber >= m_options.quitFrame) Quit();
+        FrameMark;
         
         // Логирование FPS каждую секунду
         static float fpsLogTimer = 0.0f;
         fpsLogTimer += deltaTime;
-        if (fpsLogTimer >= 1.0f) {
+        if (fpsLogTimer >= 1.0f && !m_benchmark->Enabled()) {
             std::ostringstream oss;
             oss << "FPS: " << m_timer.GetFPS() << " | DeltaTime: " << deltaTime * 1000.0f << "ms";
             LOG_DEBUG(oss.str());
@@ -97,10 +154,25 @@ void Application::Run() {
     }
     
     LOG_INFO("Main game loop ended");
+    m_benchmark->Write();
 }
 
 void Application::Shutdown() {
+    if (!m_hwnd && !m_renderer && !m_jobs && !m_stateManager) return;
+    std::exception_ptr gpuError;
+    m_isRunning = false;
     LOG_INFO("Shutting down application");
+    if (m_stateManager) if (auto* state = dynamic_cast<EditorState*>(m_stateManager->GetCurrentState())) state->CancelBackgroundWork();
+    if (m_resources) m_resources->Shutdown();
+    ResourceCatalog::GetInstance().Shutdown();
+    if (m_jobs) m_jobs->Shutdown();
+    if (m_renderer) {
+        try { m_renderer->FlushGpu(); }
+        catch (...) { gpuError = std::current_exception(); }
+    }
+    m_stateManager.reset();
+    m_resources.reset();
+    m_jobs.reset();
     
     if (m_world) {
         m_world->Clear();
@@ -112,8 +184,6 @@ void Application::Shutdown() {
         m_renderer.reset();
     }
     
-    m_stateManager.reset();
-    
     if (m_hwnd) {
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
@@ -121,6 +191,7 @@ void Application::Shutdown() {
     
     // Освобождаем консоль
     FreeConsole();
+    if (gpuError) std::rethrow_exception(gpuError);
 }
 
 void Application::ChangeState(const std::string& stateName) {
@@ -147,7 +218,7 @@ bool Application::CreateAppWindow(HINSTANCE hInstance, int width, int height) {
     m_hwnd = CreateWindowEx(
         0,
         L"GameEngineWindowClass",
-        L"AID5.1 WYSIWYG Editor - Dear ImGui Integration",
+        L"AID Studio",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         windowRect.right - windowRect.left,
@@ -225,14 +296,6 @@ LRESULT CALLBACK Application::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     switch (msg) {
         case WM_DESTROY:
             PostQuitMessage(0);
-            return 0;
-            
-        case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) {
-                if (app) {
-                    app->Quit();
-                }
-            }
             return 0;
     }
     
