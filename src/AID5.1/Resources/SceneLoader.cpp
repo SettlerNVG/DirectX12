@@ -25,6 +25,20 @@ float Number(const Json& object, const char* field, float fallback) {
     if (!std::isfinite(value)) throw std::runtime_error(std::string("Invalid scene number: ") + field);
     return value;
 }
+
+ScriptBehavior ReadBehavior(const Json& script) {
+    ScriptBehavior behavior{script.at("file").get<std::string>(), script.at("class").get<std::string>(), {}};
+    if (behavior.file.empty() || behavior.className.empty()) throw std::runtime_error("Script requires file and class");
+    const auto fields = script.value("fields", Json::object());
+    if (!fields.is_object()) throw std::runtime_error("Script fields must be an object");
+    for (const auto& [key, value] : fields.items()) {
+        if (value.is_boolean()) behavior.fields.emplace(key, value.get<bool>());
+        else if (value.is_string()) behavior.fields.emplace(key, value.get<std::string>());
+        else if (value.is_number() && std::isfinite(value.get<double>())) behavior.fields.emplace(key, value.get<double>());
+        else throw std::runtime_error("Invalid script field: " + key);
+    }
+    return behavior;
+}
 }
 SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& cancelled) {
     ZoneScopedN("Scene.ReadAndParse");
@@ -123,19 +137,11 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
             entity.camera = camera; document.hasCamera |= camera.active;
         }
         if (object.contains("hierarchy")) entity.parent = object.at("hierarchy").value("parent", 0u);
-        if (object.contains("script")) {
-            const auto& script = object.at("script");
-            ScriptBehavior behavior{script.at("file").get<std::string>(), script.at("class").get<std::string>(), {}};
-            if (behavior.file.empty() || behavior.className.empty()) throw std::runtime_error("Script requires file and class");
-            const auto fields = script.value("fields", Json::object());
-            if (!fields.is_object()) throw std::runtime_error("Script fields must be an object");
-            for (const auto& [key, value] : fields.items()) {
-                if (value.is_boolean()) behavior.fields.emplace(key, value.get<bool>());
-                else if (value.is_string()) behavior.fields.emplace(key, value.get<std::string>());
-                else if (value.is_number() && std::isfinite(value.get<double>())) behavior.fields.emplace(key, value.get<double>());
-                else throw std::runtime_error("Invalid script field: " + key);
-            }
-            entity.script = std::move(behavior);
+        if (const auto scripts = object.find("scripts"); scripts != object.end()) {
+            if (!scripts->is_array() || object.contains("script")) throw std::runtime_error("Invalid scripts array");
+            for (const auto& script : *scripts) entity.scripts.push_back(ReadBehavior(script));
+        } else if (const auto script = object.find("script"); script != object.end()) {
+            entity.scripts.push_back(ReadBehavior(*script));
         }
         document.entities.push_back(std::move(entity));
     }

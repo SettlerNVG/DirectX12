@@ -138,7 +138,7 @@ void EditorState::Update(float deltaTime) {
     ++m_frame;
     
     // Обновляем редактор
-    if (m_scripts && !m_editorGUI->IsPlayMode()) m_scripts->PumpReload(*m_world);
+    if (m_scripts) m_scripts->PumpReload(*m_world);
     if (m_options.benchmarkOutput.empty()) m_renderSystem->PollMaterials();
     m_editorGUI->Update(m_world.get(), deltaTime);
     UpdateCameraAspectFromViewport();

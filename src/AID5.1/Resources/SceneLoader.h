@@ -23,7 +23,7 @@ struct SceneEntityData {
     std::optional<SceneRigidbody> rigidbody;
     std::optional<SceneCollider> collider;
     std::optional<SceneCamera> camera;
-    std::optional<ScriptBehavior> script;
+    ScriptBehaviors scripts;
 };
 struct SceneDocument {
     std::vector<SceneEntityData> entities;

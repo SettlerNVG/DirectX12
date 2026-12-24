@@ -5,9 +5,19 @@ from aid_engine import Behavior
 
 DOOR_TIME_MULTIPLIER = 1.0
 signals = []
+__preserve_on_reload__ = ("signals",)
 
 
 class Player(Behavior):
+    editor_fields = {
+        "move_speed": 5.0,
+        "door_seconds": 5.0,
+        "plate_radius": 1.1,
+        "trap_radius": 1.45,
+        "exit_radius": 1.15,
+        "require_key": True,
+    }
+
     def on_start(self):
         self.start = self.engine.position(self.entity)
         self.plate = self.engine.find("Pressure Plate")
@@ -81,6 +91,8 @@ class Player(Behavior):
 
 
 class KeyPickup(Behavior):
+    editor_fields = {"pickup_radius": 0.95}
+
     def on_update(self, dt):
         if self.engine.near(self.entity, "Player", self.fields["pickup_radius"]) is not None:
             signals.append("key")
@@ -88,6 +100,12 @@ class KeyPickup(Behavior):
 
 
 class SpikeTrap(Behavior):
+    editor_fields = {
+        "hit_radius": 0.95,
+        "warning_seconds": 0.25,
+        "duration": 1.65,
+    }
+
     def on_start(self):
         self.age = 0.0
 

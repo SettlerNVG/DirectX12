@@ -1,9 +1,11 @@
 #pragma once
 
+#include "../Components/ScriptBehavior.h"
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 class JobSystem;
 class World;
@@ -23,6 +25,8 @@ public:
     void Stop();
 
     const std::filesystem::path& AssetRoot() const;
+    const std::vector<std::string>& SourceFiles() const;
+    const ScriptBehaviors& Assets() const;
     const std::string& ReloadStatus() const;
     const std::string& GameStatus() const;
 
