@@ -6,6 +6,8 @@
 #include "../Utils/Logger.h"
 #include "../Profiling/Profiler.h"
 #include <chrono>
+#include <algorithm>
+#include <tuple>
 #include <cmath>
 #include <cstring>
 #include <DirectXCollision.h>
@@ -47,6 +49,24 @@ bool IntersectMesh(const std::array<float, 3>* positions, const Index* indices, 
 
 RenderSystem::RenderSystem(RenderAdapter* renderer, JobSystem* jobs, ResourceManager* resources)
     : m_renderer(renderer), m_lastRenderedCount(0), m_jobs(jobs), m_resources(resources) {}
+
+void RenderSystem::PollMaterials() {
+    using Clock = std::chrono::steady_clock;
+    if (Clock::now() < m_nextPoll) return;
+    m_nextPoll = Clock::now() + std::chrono::milliseconds(300);
+    if (m_materials.ReloadChanged()) {
+        m_errors.clear();
+        if (m_resources) m_resources->ForgetFailedTextures();
+        ++m_materialRevision;
+    }
+}
+
+Material RenderSystem::EditableMaterial(const MeshRenderer& mesh) {
+    Material material = m_materials.Resolve(mesh.materialAssetPath).material;
+    if (mesh.instance) material.ApplyOverrides(*mesh.instance);
+    material.FillDefaults(m_renderer->Parameters(material.pipeline));
+    return material;
+}
 
 void RenderSystem::RefreshMaterials() {
     m_renderer->ClearMaterialPipelines();
@@ -100,7 +120,13 @@ void RenderSystem::Update(World* world, float deltaTime) {
             auto* mesh = world->GetComponent<MeshRenderer>(entity);
             if (!mesh) continue;
             const auto& entry = m_materials.Resolve(mesh->materialAssetPath);
-            const auto& texturePath = mesh->materialAssetPath.empty() ? mesh->textureAssetPath : entry.material.albedo;
+            auto& source = m_drawSources[i];
+            if (mesh->instance && !mesh->materialAssetPath.empty()) {
+                source.instance = entry.material;
+                source.instance->ApplyOverrides(*mesh->instance);
+            }
+            const auto& material = source.instance ? *source.instance : entry.material;
+            const auto& texturePath = mesh->materialAssetPath.empty() ? mesh->textureAssetPath : material.albedo;
             if (m_resources) {
                 if (mesh->meshAssetPath != mesh->requestedMeshPath) {
                     mesh->meshResource = m_resources->Request(mesh->meshAssetPath, ResourceKind::Mesh);
@@ -117,7 +143,11 @@ void RenderSystem::Update(World* world, float deltaTime) {
             object.visible = mesh->visible;
             object.color = {mesh->color.x, mesh->color.y, mesh->color.z, mesh->color.w};
             const bool drawsMesh = mesh->meshResource && mesh->meshResource->state == ResourceState::Ready;
-            m_drawSources[i] = {mesh->primitiveType, mesh->meshResource, mesh->textureResource, drawsMesh, &entry};
+            source.primitive = mesh->primitiveType;
+            source.mesh = mesh->meshResource;
+            source.texture = mesh->textureResource;
+            source.drawsMesh = drawsMesh;
+            source.entry = &entry;
         }
     }
     m_snapshotMs = elapsed(snapshotStarted);
@@ -129,37 +159,88 @@ void RenderSystem::Update(World* world, float deltaTime) {
         for (auto& object : m_snapshot) object.parent = -1;
         PrepareRenderObjects(m_snapshot, viewProjection, m_prepared, m_jobs, false);
     }
+    m_visible.resize(m_snapshot.size());
+    const auto classify = [&](size_t first, size_t last) {
+        ZoneScopedN("Render.Classify");
+        constexpr MeshBounds primitiveBounds{{-0.5f,-0.5f,-0.5f}, {0.5f,0.5f,0.5f}};
+        for (size_t i = first; i < last; ++i) {
+            const auto& source = m_drawSources[i];
+            const bool imported = source.drawsMesh && source.mesh->bounds.has_value();
+            const auto& bounds = imported ? *source.mesh->bounds : primitiveBounds;
+            m_visible[i] = m_snapshot[i].visible && (!culling || !source.Values().pipeline.shader.empty() ||
+                !OutsideFrustum(m_prepared[i].worldViewProjection, bounds.minimum, bounds.maximum));
+        }
+    };
+    if (m_parallel && m_jobs && m_snapshot.size() > 512) {
+        JobGroup group;
+        try { m_jobs->Dispatch(group, m_snapshot.size(), 512, classify); }
+        catch (...) { m_jobs->Wait(group); throw; }
+        m_jobs->Wait(group);
+    } else classify(0, m_snapshot.size());
+
+    const auto batchKey = [&](size_t index) {
+        const auto& item = m_drawSources[index];
+        return std::tie(item.entry->path, item.primitive, item.mesh, item.texture);
+    };
+    const auto canGroup = [&](size_t index) {
+        const auto& item = m_drawSources[index];
+        const auto& key = item.Values().pipeline;
+        return instancing && !item.instance && !item.Fallback() && key.shader.empty() &&
+            !key.blend && key.depthTest && key.depthWrite;
+    };
+    {
+        ZoneScopedN("Render.BuildDrawList");
+        m_order.clear();
+        culled = 0;
+        for (size_t i = 0; i < m_snapshot.size(); ++i) {
+            if (m_visible[i]) m_order.push_back(i);
+            else if (m_snapshot[i].visible) ++culled;
+        }
+        // Keep order-dependent materials separate, preserving their scene order.
+        for (size_t first = 0; first < m_order.size();) {
+            if (!canGroup(m_order[first])) { ++first; continue; }
+            size_t end = first + 1;
+            while (end < m_order.size() && canGroup(m_order[end])) ++end;
+            std::stable_sort(m_order.begin() + first, m_order.begin() + end,
+                [&](size_t a, size_t b) { return batchKey(a) < batchKey(b); });
+            first = end;
+        }
+    }
     m_prepareMs = elapsed(prepareStarted);
-    const auto submitStarted = Clock::now(); m_lastRenderedCount = 0;
+    const auto submitStarted = Clock::now();
+    m_lastRenderedCount = 0;
+    drawCalls = 0;
     {
         ZoneScopedN("Render.SubmitDraws");
-        for (size_t i = 0; i < m_snapshot.size(); ++i) {
-            if (!m_snapshot[i].visible) continue;
+        const bool recordInJobs = m_parallel && parallelRecording && m_jobs && m_order.size() >= 512;
+        if (recordInJobs) m_renderer->BeginParallelDraws();
+        for (size_t pos = 0; pos < m_order.size();) {
+            const size_t i = m_order[pos++];
             const auto& source = m_drawSources[i];
             const auto& entry = *source.entry;
             const auto& path = entry.path;
-            const bool failedTexture = source.texture && source.texture->state == ResourceState::Failed;
             if (!entry.error.empty()) ReportMaterialError(path, entry.error);
-            if (failedTexture && !path.empty() && !m_errors.count(path))
-                ReportMaterialError(path, source.texture->path + ": " + source.texture->error);
 
-            const bool fallback = !entry.error.empty() || failedTexture ||
-                (source.mesh && !source.drawsMesh);
             static const Material defaultMaterial;
             auto& object = m_prepared[i];
-            if (fallback) object.color = {1, 0.2f, 0.8f, 1};
-            const auto& error = m_renderer->BindMaterial(object, fallback ? defaultMaterial : entry.material,
-                !fallback && source.texture && source.texture->state == ResourceState::Ready ? source.texture->gpu : nullptr);
+            if (source.Fallback()) object.color = {1, 0.2f, 0.8f, 1};
+            const auto& error = m_renderer->BindMaterial(object, source.Fallback() ? defaultMaterial : source.Values(),
+                !source.Fallback() && source.texture && source.texture->state == ResourceState::Ready ? source.texture->gpu : nullptr);
             if (!error.empty()) ReportMaterialError(path, error);
-            if (source.drawsMesh) m_renderer->DrawMesh(source.mesh->gpu);
-            else switch (source.primitive) {
-                case PrimitiveType::Triangle: m_renderer->DrawTriangle(); break;
-                case PrimitiveType::Quad: m_renderer->DrawQuad(); break;
-                case PrimitiveType::Cube: m_renderer->DrawCube(); break;
+            m_batch.clear();
+            m_batch.push_back(object);
+            if (canGroup(i)) {
+                while (pos < m_order.size() && canGroup(m_order[pos]) && batchKey(i) == batchKey(m_order[pos]))
+                    m_batch.push_back(m_prepared[m_order[pos++]]);
             }
-            ++m_lastRenderedCount;
+            m_renderer->DrawInstances(source.primitive, source.drawsMesh ? source.mesh->gpu : nullptr, m_batch);
+            m_lastRenderedCount += static_cast<int>(m_batch.size());
+            ++drawCalls;
         }
+        if (recordInJobs) m_renderer->EndParallelDraws(*m_jobs);
     }
+    TracyPlot("Render.DrawCalls", static_cast<int64_t>(drawCalls));
+    TracyPlot("Render.Culled", static_cast<int64_t>(culled));
     m_renderer->ResetMaterialBinding();
     m_submitMs = elapsed(submitStarted);
     m_renderedWorld = world;
@@ -188,7 +269,7 @@ std::optional<Entity> RenderSystem::Pick(const World& world, float u, float v) c
     Entity selected = NULL_ENTITY;
     for (size_t i = 0; i < m_snapshot.size(); ++i) {
         const auto& object = m_snapshot[i];
-        if (!object.visible) continue;
+        if (!m_visible[i]) continue;
         const auto* current = world.GetComponent<MeshRenderer>(object.entity);
         if (!current || !current->visible) continue;
         const auto& source = m_drawSources[i];

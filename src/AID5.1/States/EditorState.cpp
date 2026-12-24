@@ -51,6 +51,12 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs
     m_physicsSystem = std::make_unique<PhysicsSystem>();
     m_renderSystem = std::make_unique<RenderSystem>(renderer, jobs, resources);
     m_renderSystem->SetParallel(!options.baseline && !options.serialRenderPreparation);
+    // Keep the original workload for the Lab 1 comparison.
+    if (!options.benchmarkOutput.empty() && !options.materialBenchmark) {
+        m_renderSystem->culling = false;
+        m_renderSystem->instancing = false;
+        m_renderSystem->parallelRecording = false;
+    }
     m_cameraSystem = std::make_unique<CameraSystem>(renderer, hwnd);
     m_inputManager = &InputManager::GetInstance(); // Singleton
     
@@ -133,6 +139,7 @@ void EditorState::Update(float deltaTime) {
     
     // Обновляем редактор
     if (m_scripts && !m_editorGUI->IsPlayMode()) m_scripts->PumpReload(*m_world);
+    if (m_options.benchmarkOutput.empty()) m_renderSystem->PollMaterials();
     m_editorGUI->Update(m_world.get(), deltaTime);
     UpdateCameraAspectFromViewport();
     

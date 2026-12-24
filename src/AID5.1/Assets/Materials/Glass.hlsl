@@ -6,6 +6,7 @@ cbuffer ObjectConstants : register(b0)
     float gLighting;
     float gUvScale;
     float4 gTint;
+    float RimWidth = 0.15;
 };
 
 Texture2D gTexture : register(t0);
@@ -31,7 +32,7 @@ float4 PS(Surface input) : SV_Target
 {
     float4 surface = gTexture.Sample(gSampler, input.uv) * input.color;
     float2 edge = abs(frac(input.uv) - 0.5) * 2;
-    float rim = smoothstep(0.85, 1.0, max(edge.x, edge.y));
+    float rim = smoothstep(1.0 - clamp(RimWidth, 0.01, 1.0), 1.0, max(edge.x, edge.y));
     surface.rgb += rim * gLighting;
     return surface;
 }

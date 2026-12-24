@@ -5,6 +5,7 @@
 #include "../Rendering/RenderAdapter.h"
 #include <DirectXMath.h>
 #include <optional>
+#include <chrono>
 #include <unordered_map>
 #include "../Jobs/JobSystem.h"
 #include "../Resources/ResourceManager.h"
@@ -30,6 +31,10 @@ public:
     double GetSnapshotMs() const { return m_snapshotMs; }
     double GetSubmitMs() const { return m_submitMs; }
     void RefreshMaterials();
+    void PollMaterials();
+    Material EditableMaterial(const MeshRenderer& mesh);
+    bool culling = true, instancing = true, parallelRecording = true;
+    size_t culled = 0, drawCalls = 0;
     const std::string& MaterialError(const std::string& path) const;
 
 private:
@@ -47,12 +52,22 @@ private:
         ResourceHandle mesh, texture;
         bool drawsMesh = false;
         const MaterialEntry* entry = nullptr;
+        std::optional<Material> instance;
+        const Material& Values() const { return instance ? *instance : entry->material; }
+        bool Fallback() const {
+            return !entry->error.empty() || (mesh && !drawsMesh) ||
+                (texture && texture->state == ResourceState::Failed);
+        }
     };
+    std::chrono::steady_clock::time_point m_nextPoll{};
     uint64_t m_materialRevision = 0;
     MaterialLibrary m_materials;
     std::unordered_map<std::string, std::string> m_errors;
     void ReportMaterialError(const std::string& path, const std::string& reason);
     std::vector<DrawSource> m_drawSources;
+    std::vector<size_t> m_order;
+    std::vector<PreparedObject> m_batch;
+    std::vector<uint8_t> m_visible;
     const World* m_renderedWorld = nullptr;
     uint64_t m_renderedGeneration = 0;
     Matrix4 m_renderedViewProjection{};

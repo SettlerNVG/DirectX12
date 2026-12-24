@@ -141,7 +141,8 @@ void ResourceCatalog::ScanDirectory(const std::string& directory, const CancelCh
         AssetInfo info;
         info.type = type;
         info.name = path.filename().u8string();
-        info.path = type == AssetType::Material ? fs::absolute(path).lexically_normal().u8string() : path.u8string();
+        info.path = (type == AssetType::Material || type == AssetType::Texture)
+            ? fs::absolute(path).lexically_normal().u8string() : path.u8string();
         info.sizeBytes = size;
 
         m_totalSizeBytes += size;

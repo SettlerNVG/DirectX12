@@ -1,6 +1,7 @@
 #include "Material.h"
 #include "../ThirdParty/nlohmann/json.hpp"
 #include "../Profiling/Profiler.h"
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -56,6 +57,15 @@ void Apply(Material& material, const Json& json, const fs::path& directory, bool
             if (material.uvScale <= 0) throw std::runtime_error("uvScale must be positive");
         } else if (key == "albedo") {
             material.albedo = value.is_null() ? "" : PathField(value, directory, key);
+        } else if (key == "parameters") {
+            if (!value.is_object()) throw std::runtime_error("Expected parameters object");
+            for (const auto& [name, scalar] : value.items()) {
+                if (name.empty() || name.size() > 64 || name.find('\0') != std::string::npos || !scalar.is_number())
+                    throw std::runtime_error("Invalid scalar parameter " + name);
+                const auto f = scalar.get<float>();
+                if (!std::isfinite(f)) throw std::runtime_error("Non-finite parameter " + name);
+                material.scalars[name] = f;
+            }
         } else if (instance) {
             throw std::runtime_error("Instance cannot override " + key);
         } else if (key == "shader") {
@@ -73,37 +83,77 @@ void Apply(Material& material, const Json& json, const fs::path& directory, bool
     }
 }
 
-Material Load(const fs::path& path) {
-    const auto json = Read(path);
-    Material material;
-    const bool instance = json.contains("base");
-    auto base = path;
-    if (instance) base = fs::u8path(PathField(json.at("base"), path.parent_path(), "base"));
-    const auto definition = instance ? Read(base) : json;
-    if (definition.contains("base")) throw std::runtime_error("Expected base material, got instance: " + base.u8string());
-    if (!definition.contains("shader")) throw std::runtime_error("Missing shader in " + base.u8string());
-    try {
-        Apply(material, definition, base.parent_path(), false);
-    } catch (const std::exception& e) {
-        throw std::runtime_error(base.u8string() + ": " + e.what());
-    }
-    if (instance) Apply(material, json, path.parent_path(), true);
-    if (!material.pipeline.depthTest && material.pipeline.depthWrite)
-        throw std::runtime_error("depthWrite requires depthTest");
-    return material;
+fs::file_time_type Timestamp(const fs::path& path) {
+    std::error_code ec;
+    return fs::last_write_time(path, ec);
 }
+
+void Load(MaterialEntry& entry, const fs::path& path, size_t depth) {
+    if (depth >= 32) throw std::runtime_error("Material inheritance exceeds 32 levels");
+    const auto file = fs::absolute(path).lexically_normal();
+    for (const auto& dependency : entry.dependencies)
+        if (dependency.first == file) throw std::runtime_error("Material cycle at " + file.u8string());
+    entry.dependencies.emplace_back(file, Timestamp(file));
+    try {
+        const auto json = Read(file);
+        const bool instance = json.contains("base");
+        if (instance) {
+            Load(entry, fs::u8path(PathField(json.at("base"), file.parent_path(), "base")), depth + 1);
+        } else if (!json.contains("shader")) {
+            throw std::runtime_error("Missing shader");
+        }
+        Apply(entry.material, json, file.parent_path(), instance);
+        if (!entry.material.pipeline.depthTest && entry.material.pipeline.depthWrite)
+            throw std::runtime_error("depthWrite requires depthTest");
+    } catch (const std::exception& e) {
+        throw std::runtime_error(file.u8string() + ": " + e.what());
+    }
+}
+
+void ReadEntry(MaterialEntry& entry) {
+    ZoneScopedN("Material.Load");
+    MaterialEntry next;
+    next.path = entry.path;
+    try {
+        Load(next, fs::u8path(next.path), 0);
+    } catch (const std::exception& e) {
+        next.error = e.what();
+        next.material = {};
+    }
+    entry = std::move(next);
+}
+}
+
+void Material::ApplyOverrides(const MaterialOverrides& values) {
+    if (values.albedo) albedo = *values.albedo;
+    if (values.tint) tint = *values.tint;
+    if (values.lighting) lighting = *values.lighting;
+    if (values.uvScale) uvScale = *values.uvScale;
+    for (const auto& [name, value] : values.scalars) scalars[name] = value;
+}
+
+void Material::FillDefaults(const std::vector<ShaderParameter>& parameters) {
+    for (const auto& param : parameters) scalars.try_emplace(param.name, param.initial);
 }
 
 const MaterialEntry& MaterialLibrary::Resolve(const std::string& path) {
     auto [it, inserted] = m_entries.try_emplace(path);
     if (inserted && !path.empty()) {
-        ZoneScopedN("Material.Load");
         it->second.path = path;
-        try {
-            it->second.material = Load(fs::u8path(path));
-        } catch (const std::exception& e) {
-            it->second.error = e.what();
-        }
+        ReadEntry(it->second);
     }
     return it->second;
+}
+
+bool MaterialLibrary::ReloadChanged() {
+    bool changed = false;
+    for (auto& [path, entry] : m_entries) {
+        const bool dirty = std::any_of(entry.dependencies.begin(), entry.dependencies.end(),
+            [](const auto& dep) { return Timestamp(dep.first) != dep.second; });
+        if (dirty) {
+            ReadEntry(entry);
+            changed = true;
+        }
+    }
+    return changed;
 }

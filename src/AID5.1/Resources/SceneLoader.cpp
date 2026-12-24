@@ -73,6 +73,35 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
             mesh.visible = m.value("visible", true); mesh.color = Vector(m, "color", mesh.color);
             mesh.mesh = resourcePath(m, "meshAssetPath"); mesh.texture = resourcePath(m, "textureAssetPath"); mesh.shader = resourcePath(m, "shaderAssetPath");
             mesh.material = resourcePath(m, "materialAssetPath");
+            if (m.contains("instance")) {
+                const auto& data = m.at("instance");
+                if (!data.is_object() || mesh.material.empty()) throw std::runtime_error("Invalid material instance");
+                auto& overrides = mesh.instance.emplace();
+                if (data.contains("albedo")) overrides.albedo = resourcePath(data, "albedo");
+                if (data.contains("tint")) {
+                    overrides.tint = Vector<4>(data, "tint", {});
+                    for (float channel : *overrides.tint)
+                        if (channel < 0 || channel > 1) throw std::runtime_error("Invalid material tint");
+                }
+                if (data.contains("lighting")) {
+                    overrides.lighting = Number(data, "lighting", 1);
+                    if (*overrides.lighting < 0 || *overrides.lighting > 1) throw std::runtime_error("Invalid lighting");
+                }
+                if (data.contains("uvScale")) {
+                    overrides.uvScale = Number(data, "uvScale", 1);
+                    if (*overrides.uvScale <= 0 || *overrides.uvScale > 128) throw std::runtime_error("Invalid UV scale");
+                }
+                if (data.contains("parameters")) {
+                    const auto& params = data.at("parameters");
+                    if (!params.is_object()) throw std::runtime_error("Invalid material parameters");
+                    for (const auto& [key, value] : params.items()) {
+                        if (key.empty() || key.size() > 64 || key.find('\0') != std::string::npos ||
+                            !value.is_number() || !std::isfinite(value.get<float>()))
+                            throw std::runtime_error("Invalid instance parameter");
+                        overrides.scalars[key] = value.get<float>();
+                    }
+                }
+            }
             entity.mesh = std::move(mesh);
         }
         if (object.contains("rigidbody")) {

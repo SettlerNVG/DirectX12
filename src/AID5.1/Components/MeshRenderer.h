@@ -1,6 +1,7 @@
 #pragma once
 
 #include <DirectXMath.h>
+#include "../Rendering/Material.h"
 #include <string>
 #include "../Resources/AssetData.h"
 
@@ -20,6 +21,7 @@ struct MeshRenderer {
     std::string textureAssetPath;
     std::string shaderAssetPath;
     std::string materialAssetPath;
+    std::optional<MaterialOverrides> instance;
     ResourceHandle meshResource, textureResource;
     std::string requestedMeshPath, requestedTexturePath;
     uint64_t textureRevision = 0;

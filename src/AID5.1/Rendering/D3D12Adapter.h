@@ -24,6 +24,7 @@ struct ObjectConstants {
     float uvScale = 1.0f;
     float padding[2]{};
     DirectX::XMFLOAT4 tint{1, 1, 1, 1};
+    float custom[20]{};
 };
 
 class D3D12Adapter : public RenderAdapter, public ResourceUploader {
@@ -33,6 +34,7 @@ public:
     
     bool Initialize(HWND hwnd, int width, int height) override;
     void Shutdown() override;
+    static void RunRenderTest();
     
     void BeginFrame() override;
     void EndFrame() override;
@@ -48,6 +50,11 @@ public:
     Matrix4 GetViewProjection() const override;
     const std::string& BindMaterial(const PreparedObject& object, const Material& material,
         const std::shared_ptr<GpuAsset>& texture) override;
+    const std::vector<ShaderParameter>& Parameters(const PipelineKey& key) override;
+    void BeginParallelDraws() override;
+    void EndParallelDraws(JobSystem& jobs) override;
+    void DrawInstances(PrimitiveType primitive, const std::shared_ptr<GpuAsset>& mesh,
+        const std::vector<PreparedObject>& objects) override;
     void ResetMaterialBinding() override;
     void ClearMaterialPipelines() override;
     size_t PipelineCount() const override;
@@ -91,13 +98,31 @@ private:
     struct Pipeline {
         ComPtr<ID3D12PipelineState> state;
         std::string error;
+        std::vector<ShaderParameter> parameters;
     };
     const Pipeline& GetPipeline(const PipelineKey& key);
-    ComPtr<ID3D12PipelineState> CreatePipelineState(const PipelineKey& key);
+    ComPtr<ID3D12PipelineState> CreatePipelineState(const PipelineKey& key, std::vector<ShaderParameter>& parameters);
     void BindTexture(const std::shared_ptr<GpuAsset>& texture);
     bool CreateGeometry();
     
     bool UpdateConstantBuffer();
+    void SetObject(const PreparedObject& object);
+    struct DrawPacket {
+        ID3D12PipelineState* pipeline;
+        D3D12_GPU_DESCRIPTOR_HANDLE texture;
+        D3D12_GPU_VIRTUAL_ADDRESS constants;
+        D3D12_VERTEX_BUFFER_VIEW vertices;
+        D3D12_INDEX_BUFFER_VIEW indices{};
+        UINT count, instances;
+    };
+    struct DrawList {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+    };
+    void SetSceneState(ID3D12GraphicsCommandList* list) const;
+    static void RecordGeometry(ID3D12GraphicsCommandList* list, const DrawPacket& draw);
+    bool m_collectDraws = false;
+    std::vector<DrawPacket> m_draws;
     void FinishUploads(UINT64 fenceValue);
     void RetireUploads();
     bool CreateFallbackTexture();
@@ -105,6 +130,7 @@ private:
     void MoveToNextFrame();
     
     static const UINT FrameCount = 2;
+    DrawList m_drawLists[FrameCount][2];
     UINT m_frameIndex;
     
     ComPtr<ID3D12Device> m_device;

@@ -5,6 +5,7 @@
 #include "../Resources/AssetData.h"
 #include "RenderPreparation.h"
 #include "Material.h"
+#include "../Components/MeshRenderer.h"
 
 // Интерфейс адаптера рендеринга (расширенный для ECS)
 class RenderAdapter {
@@ -28,6 +29,11 @@ public:
     virtual Matrix4 GetViewProjection() const = 0;
     virtual const std::string& BindMaterial(const PreparedObject& object, const Material& material,
         const std::shared_ptr<GpuAsset>& texture) = 0;
+    virtual const std::vector<ShaderParameter>& Parameters(const PipelineKey& key) = 0;
+    virtual void BeginParallelDraws() {}
+    virtual void EndParallelDraws(JobSystem&) {}
+    virtual void DrawInstances(PrimitiveType primitive, const std::shared_ptr<GpuAsset>& mesh,
+        const std::vector<PreparedObject>& objects) = 0;
     virtual void ResetMaterialBinding() = 0;
     virtual void ClearMaterialPipelines() = 0;
     virtual size_t PipelineCount() const = 0;

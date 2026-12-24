@@ -26,6 +26,7 @@ inline Entity CreateSceneEntity(World& world, const SceneEntityData& source) {
             mesh.textureAssetPath = m.texture;
             mesh.shaderAssetPath = m.shader;
             mesh.materialAssetPath = m.material;
+            mesh.instance = m.instance;
             world.AddComponent(entity, mesh);
         }
         if (source.rigidbody) {

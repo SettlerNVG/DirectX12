@@ -707,12 +707,60 @@ void EditorGUI::CreateInspector(World* world) {
 
                     drawAssetCombo("Mesh", AssetType::Mesh, meshRenderer->meshAssetPath);
                     ImGui::BeginDisabled(!CanEditScene());
+                    const auto previousMaterial = meshRenderer->materialAssetPath;
                     drawAssetCombo("Material", AssetType::Material, meshRenderer->materialAssetPath);
+                    if (previousMaterial != meshRenderer->materialAssetPath) meshRenderer->instance.reset();
                     ImGui::EndDisabled();
                     if (meshRenderer->materialAssetPath.empty()) {
                         drawAssetCombo("Texture", AssetType::Texture, meshRenderer->textureAssetPath);
                         ImGui::TextDisabled("Built-in shader");
                     } else if (m_renderSystem) {
+                        ImGui::BeginDisabled(!CanEditScene());
+                        if (!meshRenderer->instance) {
+                            if (ImGui::Button("Create instance")) {
+                                RecordComponentEdit(*meshRenderer);
+                                meshRenderer->instance.emplace();
+                            }
+                        } else {
+                            if (ImGui::Button("Remove instance")) {
+                                RecordComponentEdit(*meshRenderer);
+                                meshRenderer->instance.reset();
+                            }
+                            if (meshRenderer->instance) {
+                                auto& overrides = *meshRenderer->instance;
+                                auto values = m_renderSystem->EditableMaterial(*meshRenderer);
+                                ImGui::TextDisabled("Local overrides");
+                                if (ImGui::ColorEdit4("Tint", values.tint.data())) {
+                                    RecordInspectorEdit(*meshRenderer);
+                                    overrides.tint = values.tint;
+                                }
+                                if (ImGui::SliderFloat("Lighting", &values.lighting, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                                    RecordInspectorEdit(*meshRenderer);
+                                    overrides.lighting = values.lighting;
+                                }
+                                if (ImGui::DragFloat("UV scale", &values.uvScale, 0.05f, 0.01f, 128, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                                    RecordInspectorEdit(*meshRenderer);
+                                    overrides.uvScale = values.uvScale;
+                                }
+                                for (const auto& param : m_renderer->Parameters(values.pipeline)) {
+                                    float& value = values.scalars.at(param.name);
+                                    ImGui::PushID("ShaderScalar");
+                                    if (ImGui::DragFloat(param.name.c_str(), &value, 0.01f) && std::isfinite(value)) {
+                                        RecordInspectorEdit(*meshRenderer);
+                                        overrides.scalars[param.name] = value;
+                                    }
+                                    ImGui::PopID();
+                                }
+                                const auto albedo = values.albedo;
+                                drawAssetCombo("Albedo", AssetType::Texture, values.albedo);
+                                if (albedo != values.albedo) overrides.albedo = values.albedo;
+                                if (ImGui::Button("Inherit all")) {
+                                    RecordComponentEdit(*meshRenderer);
+                                    overrides = {};
+                                }
+                            }
+                        }
+                        ImGui::EndDisabled();
                         const auto& error = m_renderSystem->MaterialError(meshRenderer->materialAssetPath);
                         if (!error.empty()) {
                             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.4f, 1));
@@ -1012,6 +1060,7 @@ void EditorGUI::CreateAssetBrowser(World* world) {
                             if (path != asset.path || (asset.type == AssetType::Texture && !selectedMesh->materialAssetPath.empty())) {
                                 RecordComponentEdit(*selectedMesh);
                                 if (asset.type == AssetType::Texture) selectedMesh->materialAssetPath.clear();
+                                if (asset.type != AssetType::Mesh) selectedMesh->instance.reset();
                                 path = asset.path;
                             }
                         }
@@ -1474,6 +1523,16 @@ void EditorGUI::SaveScene(World* world, const char* path) {
                  << ", \"shaderAssetPath\": \"" << EscapeJsonString(mesh->shaderAssetPath) << "\""
                  << ", \"color\": ";
             WriteVec4(file, mesh->color);
+            if (mesh->instance && !mesh->materialAssetPath.empty()) {
+                const auto& instance = *mesh->instance;
+                auto data = nlohmann::json::object();
+                if (instance.tint) data["tint"] = *instance.tint;
+                if (instance.albedo) data["albedo"] = *instance.albedo;
+                if (instance.lighting) data["lighting"] = *instance.lighting;
+                if (instance.uvScale) data["uvScale"] = *instance.uvScale;
+                if (!instance.scalars.empty()) data["parameters"] = instance.scalars;
+                file << ", \"instance\": " << data.dump();
+            }
             file << " }";
         }
         if (auto* rigidbody = world->GetComponent<Rigidbody>(entity)) {
@@ -1696,8 +1755,13 @@ void EditorGUI::PumpSceneLoad(World* world) {
 void EditorGUI::CreateLabPanel() {
     if (!m_jobs || !m_resources || !m_renderSystem) return;
     if (m_labInteractive && ImGui::Begin("Lab 3 - Materials")) {
-        ImGui::Text("PSOs: %zu | Switches: %zu | Draws: %d", m_renderer->PipelineCount(),
+        ImGui::Text("PSOs: %zu | Switches: %zu | Objects: %d", m_renderer->PipelineCount(),
             m_renderer->PipelineSwitches(), m_renderSystem->GetLastRenderedCount());
+        ImGui::Checkbox("Frustum culling", &m_renderSystem->culling);
+        ImGui::SameLine();
+        ImGui::Checkbox("Instancing", &m_renderSystem->instancing);
+        ImGui::Checkbox("Parallel recording (512+ objects)", &m_renderSystem->parallelRecording);
+        ImGui::Text("Culled: %zu | Draw calls: %zu", m_renderSystem->culled, m_renderSystem->drawCalls);
         if (ImGui::Button("Refresh materials")) {
             m_renderSystem->RefreshMaterials();
             ResourceCatalog::GetInstance().Refresh();
