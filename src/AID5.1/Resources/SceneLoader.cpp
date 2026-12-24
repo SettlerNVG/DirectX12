@@ -71,7 +71,9 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
             const auto& m = object.at("meshRenderer"); SceneMesh mesh;
             mesh.primitive = m.value("primitiveType", 0); if (mesh.primitive < 0 || mesh.primitive > 2) throw std::runtime_error("Invalid primitive type");
             mesh.visible = m.value("visible", true); mesh.color = Vector(m, "color", mesh.color);
-            mesh.mesh = resourcePath(m, "meshAssetPath"); mesh.texture = resourcePath(m, "textureAssetPath"); mesh.shader = resourcePath(m, "shaderAssetPath"); entity.mesh = std::move(mesh);
+            mesh.mesh = resourcePath(m, "meshAssetPath"); mesh.texture = resourcePath(m, "textureAssetPath"); mesh.shader = resourcePath(m, "shaderAssetPath");
+            mesh.material = resourcePath(m, "materialAssetPath");
+            entity.mesh = std::move(mesh);
         }
         if (object.contains("rigidbody")) {
             const auto& r = object.at("rigidbody"); SceneRigidbody rb; rb.mass = Number(r, "mass", 1);

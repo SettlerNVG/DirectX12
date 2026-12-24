@@ -16,7 +16,8 @@ RuntimeOptions RuntimeOptions::Parse(const std::vector<std::string>& args) {
             if (used != text.size() || n < min || n > max) throw std::invalid_argument("Out-of-range number for " + arg);
             return static_cast<size_t>(n);
         };
-        if (arg == "--baseline") result.baseline = true;
+        if (arg == "--material-benchmark") result.materialBenchmark = true;
+        else if (arg == "--baseline") result.baseline = true;
         else if (arg == "--serial-render-prep") result.serialRenderPreparation = true;
         else if (arg == "--no-vsync") result.vsync = false;
         else if (arg == "--workers") result.workers = number(1, 128);
@@ -30,5 +31,7 @@ RuntimeOptions RuntimeOptions::Parse(const std::vector<std::string>& args) {
         else if (arg == "--project-root") result.projectRoot = value();
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
+    if (result.materialBenchmark && (!result.entities || result.benchmarkOutput.empty()))
+        throw std::invalid_argument("--material-benchmark requires --entities and --benchmark-output");
     return result;
 }

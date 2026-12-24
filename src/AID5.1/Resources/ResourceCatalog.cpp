@@ -60,6 +60,7 @@ void ResourceCatalog::RefreshSynchronous(const CancelCheck& cancelled) {
 
     const std::vector<std::string> roots = {
         m_projectRoot + "\\Assets",
+        m_projectRoot + "\\src\\AID5.1\\Assets",
         m_projectRoot + "\\Textures",
         m_projectRoot + "\\Shaders",
         m_projectRoot + "\\Models",
@@ -140,7 +141,7 @@ void ResourceCatalog::ScanDirectory(const std::string& directory, const CancelCh
         AssetInfo info;
         info.type = type;
         info.name = path.filename().u8string();
-        info.path = path.u8string();
+        info.path = type == AssetType::Material ? fs::absolute(path).lexically_normal().u8string() : path.u8string();
         info.sizeBytes = size;
 
         m_totalSizeBytes += size;

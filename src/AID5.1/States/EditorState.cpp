@@ -125,7 +125,7 @@ void EditorState::Update(float deltaTime) {
     // Обновляем ввод
     m_inputManager->Update();
     ResourceCatalog::GetInstance().Pump();
-    if (m_options.entities && !m_demoQueued && m_frame >= m_options.loadFrame) {
+    if (!m_options.materialBenchmark && m_options.entities && !m_demoQueued && m_frame >= m_options.loadFrame) {
         ZoneScopedN("Benchmark.RequestResourceBatch");
         QueueDemoResources();
     }
@@ -349,6 +349,8 @@ void EditorState::CreateBenchmarkScene(size_t count) {
     m_world->AddComponent(m_editorCameraEntity, camera); m_world->AddComponent(m_editorCameraEntity, Tag("Benchmark Camera"));
     const size_t side = static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(count))));
     Entity parent = NULL_ENTITY;
+    const auto materials = m_options.materialBenchmark && !std::filesystem::exists("Assets/Materials") ?
+        "src/AID5.1/Assets/Materials/" : "Assets/Materials/";
     for (size_t i = 0; i < count; ++i) {
         const Entity entity = m_world->CreateEntity();
         Transform transform;
@@ -361,7 +363,12 @@ void EditorState::CreateBenchmarkScene(size_t count) {
             transform.position = {1.2f * static_cast<float>(i % 16), 0.1f * float(i % 3), 0};
         }
         m_world->AddComponent(entity, transform);
-        m_world->AddComponent(entity, MeshRenderer(PrimitiveType::Cube, {0.3f + 0.05f * float(i % 9), 0.55f, 0.8f, 1}));
+        MeshRenderer mesh(PrimitiveType::Cube, {0.3f + 0.05f * float(i % 9), 0.55f, 0.8f, 1});
+        if (m_options.materialBenchmark) {
+            mesh.materialAssetPath = std::string(materials) + (i % 2 ? "Checker.mat" : "Amber.mat");
+            mesh.color = {1, 1, 1, 1};
+        }
+        m_world->AddComponent(entity, mesh);
         m_world->AddComponent(entity, Tag("Benchmark " + std::to_string(i)));
     }
     m_editorGUI->ClearEditHistory();

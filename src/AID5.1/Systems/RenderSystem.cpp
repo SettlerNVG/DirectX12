@@ -48,6 +48,27 @@ bool IntersectMesh(const std::array<float, 3>* positions, const Index* indices, 
 RenderSystem::RenderSystem(RenderAdapter* renderer, JobSystem* jobs, ResourceManager* resources)
     : m_renderer(renderer), m_lastRenderedCount(0), m_jobs(jobs), m_resources(resources) {}
 
+void RenderSystem::RefreshMaterials() {
+    m_renderer->ClearMaterialPipelines();
+    m_drawSources.clear();
+    InvalidateView();
+    m_materials.Clear();
+    m_errors.clear();
+    if (m_resources) m_resources->ForgetFailedTextures();
+    ++m_materialRevision;
+}
+
+const std::string& RenderSystem::MaterialError(const std::string& path) const {
+    static const std::string empty;
+    const auto found = m_errors.find(path);
+    return found == m_errors.end() ? empty : found->second;
+}
+
+void RenderSystem::ReportMaterialError(const std::string& path, const std::string& reason) {
+    auto [it, inserted] = m_errors.try_emplace(path, reason);
+    if (inserted) LOG_ERROR("Material " + path + ": " + it->second);
+}
+
 void RenderSystem::Update(World* world, float deltaTime) {
     (void)deltaTime;
     ZoneScopedN("RenderSystem");
@@ -78,21 +99,25 @@ void RenderSystem::Update(World* world, float deltaTime) {
             if (!transform) continue;
             auto* mesh = world->GetComponent<MeshRenderer>(entity);
             if (!mesh) continue;
+            const auto& entry = m_materials.Resolve(mesh->materialAssetPath);
+            const auto& texturePath = mesh->materialAssetPath.empty() ? mesh->textureAssetPath : entry.material.albedo;
             if (m_resources) {
                 if (mesh->meshAssetPath != mesh->requestedMeshPath) {
                     mesh->meshResource = m_resources->Request(mesh->meshAssetPath, ResourceKind::Mesh);
                     mesh->requestedMeshPath = mesh->meshAssetPath;
                 }
-                if (mesh->textureAssetPath != mesh->requestedTexturePath) {
-                    mesh->textureResource = m_resources->Request(mesh->textureAssetPath, ResourceKind::Texture);
-                    mesh->requestedTexturePath = mesh->textureAssetPath;
+                if (texturePath != mesh->requestedTexturePath ||
+                    (mesh->textureResource && mesh->textureResource->state == ResourceState::Failed &&
+                     mesh->textureRevision != m_materialRevision)) {
+                    mesh->textureResource = m_resources->Request(texturePath, ResourceKind::Texture);
+                    mesh->requestedTexturePath = texturePath;
+                    mesh->textureRevision = m_materialRevision;
                 }
             }
             object.visible = mesh->visible;
             object.color = {mesh->color.x, mesh->color.y, mesh->color.z, mesh->color.w};
-            if (mesh->meshResource && mesh->meshResource->state != ResourceState::Ready) object.color = {1.0f, 0.2f, 0.8f, 1.0f};
             const bool drawsMesh = mesh->meshResource && mesh->meshResource->state == ResourceState::Ready;
-            m_drawSources[i] = {mesh->primitiveType, mesh->meshResource, mesh->textureResource, drawsMesh};
+            m_drawSources[i] = {mesh->primitiveType, mesh->meshResource, mesh->textureResource, drawsMesh, &entry};
         }
     }
     m_snapshotMs = elapsed(snapshotStarted);
@@ -111,8 +136,21 @@ void RenderSystem::Update(World* world, float deltaTime) {
         for (size_t i = 0; i < m_snapshot.size(); ++i) {
             if (!m_snapshot[i].visible) continue;
             const auto& source = m_drawSources[i];
-            m_renderer->SetPreparedObject(m_prepared[i]);
-            m_renderer->BindTexture(source.texture && source.texture->state == ResourceState::Ready ? source.texture->gpu : nullptr);
+            const auto& entry = *source.entry;
+            const auto& path = entry.path;
+            const bool failedTexture = source.texture && source.texture->state == ResourceState::Failed;
+            if (!entry.error.empty()) ReportMaterialError(path, entry.error);
+            if (failedTexture && !path.empty() && !m_errors.count(path))
+                ReportMaterialError(path, source.texture->path + ": " + source.texture->error);
+
+            const bool fallback = !entry.error.empty() || failedTexture ||
+                (source.mesh && !source.drawsMesh);
+            static const Material defaultMaterial;
+            auto& object = m_prepared[i];
+            if (fallback) object.color = {1, 0.2f, 0.8f, 1};
+            const auto& error = m_renderer->BindMaterial(object, fallback ? defaultMaterial : entry.material,
+                !fallback && source.texture && source.texture->state == ResourceState::Ready ? source.texture->gpu : nullptr);
+            if (!error.empty()) ReportMaterialError(path, error);
             if (source.drawsMesh) m_renderer->DrawMesh(source.mesh->gpu);
             else switch (source.primitive) {
                 case PrimitiveType::Triangle: m_renderer->DrawTriangle(); break;
@@ -122,6 +160,7 @@ void RenderSystem::Update(World* world, float deltaTime) {
             ++m_lastRenderedCount;
         }
     }
+    m_renderer->ResetMaterialBinding();
     m_submitMs = elapsed(submitStarted);
     m_renderedWorld = world;
     m_renderedGeneration = world->GetSceneGeneration();

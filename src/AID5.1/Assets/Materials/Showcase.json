@@ -1,0 +1,10 @@
+{
+  "scene": "Materials",
+  "entities": [
+    {"id": 1, "tag": "Camera", "transform": {"position": [0, 0, -7]}, "camera": {}},
+    {"id": 2, "tag": "Checker", "transform": {"position": [-2, 0, 0], "scale": [1.6, 1.6, 1]}, "meshRenderer": {"primitiveType": 1, "materialAssetPath": "Checker.mat"}},
+    {"id": 3, "tag": "Amber", "transform": {"position": [0, 0, 0], "scale": [1.6, 1.6, 1]}, "meshRenderer": {"primitiveType": 1, "materialAssetPath": "Amber.mat"}},
+    {"id": 4, "tag": "Behind glass", "transform": {"position": [2, 0, 0], "scale": [1.6, 1.6, 1]}, "meshRenderer": {"primitiveType": 1, "materialAssetPath": "Checker.mat"}},
+    {"id": 5, "tag": "Glass", "transform": {"position": [2, 0, -0.2], "scale": [1.6, 1.6, 1]}, "meshRenderer": {"primitiveType": 1, "materialAssetPath": "Glass.mat"}}
+  ]
+}

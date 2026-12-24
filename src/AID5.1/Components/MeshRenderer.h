@@ -19,8 +19,10 @@ struct MeshRenderer {
     std::string meshAssetPath;
     std::string textureAssetPath;
     std::string shaderAssetPath;
+    std::string materialAssetPath;
     ResourceHandle meshResource, textureResource;
     std::string requestedMeshPath, requestedTexturePath;
+    uint64_t textureRevision = 0;
     
     MeshRenderer()
         : primitiveType(PrimitiveType::Triangle)

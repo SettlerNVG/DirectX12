@@ -1,0 +1,6 @@
+{
+  "base": "Checker.mat",
+  "albedo": "../../../Textures/bricks.dds",
+  "tint": [1, 0.75, 0.3, 1],
+  "uvScale": 1
+}

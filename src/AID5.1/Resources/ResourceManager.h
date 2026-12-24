@@ -20,6 +20,7 @@ public:
     void Pump();
     void Shutdown();
     void ClearCache();
+    void ForgetFailedTextures();
     void SetSynchronous(bool enabled) { m_synchronous = enabled; }
     bool IsSynchronous() const { return m_synchronous; }
     bool IsIdle() const;

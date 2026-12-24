@@ -21,6 +21,9 @@ struct ObjectConstants {
     DirectX::XMFLOAT4X4 world;
     DirectX::XMFLOAT4 objectColor;
     float lighting = 0.0f;
+    float uvScale = 1.0f;
+    float padding[2]{};
+    DirectX::XMFLOAT4 tint{1, 1, 1, 1};
 };
 
 class D3D12Adapter : public RenderAdapter, public ResourceUploader {
@@ -43,8 +46,12 @@ public:
     void SetProjectionMatrix(const DirectX::XMMATRIX& projection) override;
     void SetColor(float r, float g, float b, float a) override;
     Matrix4 GetViewProjection() const override;
-    void SetPreparedObject(const PreparedObject& object) override;
-    void BindTexture(const std::shared_ptr<GpuAsset>& texture) override;
+    const std::string& BindMaterial(const PreparedObject& object, const Material& material,
+        const std::shared_ptr<GpuAsset>& texture) override;
+    void ResetMaterialBinding() override;
+    void ClearMaterialPipelines() override;
+    size_t PipelineCount() const override;
+    size_t PipelineSwitches() const override { return m_pipelineSwitches; }
     void DrawMesh(const std::shared_ptr<GpuAsset>& mesh) override;
     std::shared_ptr<GpuAsset> Upload(const AssetData& data) override;
     void SetVSync(bool enabled) override { m_vsync = enabled; }
@@ -81,7 +88,13 @@ private:
     bool CreateRenderTargets();
     bool CreateDepthStencil();
     bool CreateRootSignature();
-    bool CreatePipelineState();
+    struct Pipeline {
+        ComPtr<ID3D12PipelineState> state;
+        std::string error;
+    };
+    const Pipeline& GetPipeline(const PipelineKey& key);
+    ComPtr<ID3D12PipelineState> CreatePipelineState(const PipelineKey& key);
+    void BindTexture(const std::shared_ptr<GpuAsset>& texture);
     bool CreateGeometry();
     
     bool UpdateConstantBuffer();
@@ -110,7 +123,10 @@ private:
     ComPtr<ID3D12Resource> m_depthStencil;
     
     ComPtr<ID3D12RootSignature> m_rootSignature;
-    ComPtr<ID3D12PipelineState> m_pipelineState;
+    std::map<PipelineKey, Pipeline> m_pipelines;
+    ID3D12PipelineState* m_defaultPipeline = nullptr;
+    ID3D12PipelineState* m_boundPipeline = nullptr;
+    size_t m_pipelineSwitches = 0;
     
     // Геометрия
     ComPtr<ID3D12Resource> m_triangleVertexBuffer;

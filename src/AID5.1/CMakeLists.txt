@@ -13,7 +13,7 @@ find_package(Threads REQUIRED)
 option(AID51_ENABLE_TRACY "Enable Tracy 0.12.2 instrumentation" ON)
 add_library(AID51Lab1Core STATIC
     Jobs/JobSystem.cpp Resources/AssetLoader.cpp Resources/ResourceManager.cpp
-    Rendering/RenderPreparation.cpp Core/RuntimeOptions.cpp Profiling/Benchmark.cpp Resources/SceneLoader.cpp)
+    Rendering/Material.cpp Rendering/RenderPreparation.cpp Core/RuntimeOptions.cpp Profiling/Benchmark.cpp Resources/SceneLoader.cpp)
 target_link_libraries(AID51Lab1Core PUBLIC Threads::Threads)
 target_include_directories(AID51Lab1Core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(AID51Lab1Core PUBLIC NOMINMAX)
@@ -124,6 +124,7 @@ set(HEADERS
     Physics/PhysicsSystem.h
     
     # Rendering
+    Rendering/Material.h
     Rendering/RenderAdapter.h
     Rendering/PrimitiveGeometry.h
     Rendering/D3D12Adapter.h

@@ -5,6 +5,7 @@
 #include "../Rendering/RenderAdapter.h"
 #include <DirectXMath.h>
 #include <optional>
+#include <unordered_map>
 #include "../Jobs/JobSystem.h"
 #include "../Resources/ResourceManager.h"
 #include "../Rendering/RenderPreparation.h"
@@ -28,6 +29,8 @@ public:
     double GetPrepareMs() const { return m_prepareMs; }
     double GetSnapshotMs() const { return m_snapshotMs; }
     double GetSubmitMs() const { return m_submitMs; }
+    void RefreshMaterials();
+    const std::string& MaterialError(const std::string& path) const;
 
 private:
     RenderAdapter* m_renderer;
@@ -39,7 +42,16 @@ private:
     double m_prepareMs = 0, m_snapshotMs = 0, m_submitMs = 0;
     std::vector<RenderSnapshot> m_snapshot;
     std::vector<PreparedObject> m_prepared;
-    struct DrawSource { PrimitiveType primitive; ResourceHandle mesh, texture; bool drawsMesh = false; };
+    struct DrawSource {
+        PrimitiveType primitive{};
+        ResourceHandle mesh, texture;
+        bool drawsMesh = false;
+        const MaterialEntry* entry = nullptr;
+    };
+    uint64_t m_materialRevision = 0;
+    MaterialLibrary m_materials;
+    std::unordered_map<std::string, std::string> m_errors;
+    void ReportMaterialError(const std::string& path, const std::string& reason);
     std::vector<DrawSource> m_drawSources;
     const World* m_renderedWorld = nullptr;
     uint64_t m_renderedGeneration = 0;

@@ -3,6 +3,11 @@
 #include "../Utils/Logger.h"
 #include <algorithm>
 #include <d3dcompiler.h>
+#include <d3d12shader.h>
+#include <filesystem>
+#include <fstream>
+#include <cstddef>
+#include <iterator>
 #include <stdexcept>
 #include <cstring>
 #include <mutex>
@@ -54,6 +59,66 @@ std::array<Vertex, N> PrimitiveVertices(const PrimitiveGeometry::Position (&posi
 void CheckHr(HRESULT hr, const char* operation) {
     if (FAILED(hr)) throw std::runtime_error(std::string(operation) + " failed, HRESULT=" + std::to_string(static_cast<unsigned long>(hr)));
 }
+void ValidateMaterialShader(ID3DBlob* bytes, bool vertex) {
+    ComPtr<ID3D12ShaderReflection> reflection;
+    CheckHr(D3DReflect(bytes->GetBufferPointer(), bytes->GetBufferSize(),
+        IID_PPV_ARGS(&reflection)), "D3DReflect");
+    D3D12_SHADER_DESC desc{};
+    CheckHr(reflection->GetDesc(&desc), "Shader description");
+    for (UINT i = 0; i < desc.BoundResources; ++i) {
+        D3D12_SHADER_INPUT_BIND_DESC binding{};
+        CheckHr(reflection->GetResourceBindingDesc(i, &binding), "Shader binding");
+        if (binding.BindPoint || binding.Space || binding.BindCount != 1)
+            throw std::runtime_error(std::string("Expected one resource at slot 0, space 0: ") + binding.Name);
+        if (!vertex && (binding.Type == D3D_SIT_SAMPLER ||
+            (binding.Type == D3D_SIT_TEXTURE && binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2D &&
+             binding.ReturnType == D3D_RETURN_TYPE_FLOAT))) continue;
+        if (binding.Type != D3D_SIT_CBUFFER || std::strcmp(binding.Name, "ObjectConstants") != 0)
+            throw std::runtime_error(std::string("Unsupported resource: ") + binding.Name);
+
+        auto* buffer = reflection->GetConstantBufferByName(binding.Name);
+        D3D12_SHADER_BUFFER_DESC layout{};
+        CheckHr(buffer->GetDesc(&layout), "ObjectConstants description");
+        if (layout.Size > sizeof(ObjectConstants)) throw std::runtime_error("ObjectConstants is too large");
+        struct Field { const char* name; UINT offset, size; };
+        constexpr Field fields[] = {{"gWorldViewProj", 0, 64}, {"gWorld", 64, 64},
+            {"gObjectColor", 128, 16}, {"gLighting", 144, 4}, {"gUvScale", 148, 4}, {"gTint", 160, 16}};
+        for (UINT j = 0; j < layout.Variables; ++j) {
+            auto* var = buffer->GetVariableByIndex(j);
+            D3D12_SHADER_VARIABLE_DESC info{};
+            D3D12_SHADER_TYPE_DESC type{};
+            CheckHr(var->GetDesc(&info), "Constant description");
+            CheckHr(var->GetType()->GetDesc(&type), "Constant type");
+            const auto match = std::find_if(std::begin(fields), std::end(fields), [&](const Field& field) {
+                return std::strcmp(field.name, info.Name) == 0 && field.offset == info.StartOffset &&
+                    field.size == info.Size && type.Type == D3D_SVT_FLOAT && !type.Elements &&
+                    type.Class == (field.size == 64 ? D3D_SVC_MATRIX_COLUMNS :
+                        field.size == 16 ? D3D_SVC_VECTOR : D3D_SVC_SCALAR);
+            });
+            if (match == std::end(fields))
+                throw std::runtime_error(std::string("Incompatible ObjectConstants field: ") + info.Name);
+        }
+    }
+    if (!vertex) {
+        if (desc.OutputParameters != 1) throw std::runtime_error("Expected one pixel output");
+        D3D12_SIGNATURE_PARAMETER_DESC output{};
+        CheckHr(reflection->GetOutputParameterDesc(0, &output), "Pixel output");
+        if (output.SystemValueType != D3D_NAME_TARGET || output.SemanticIndex != 0 ||
+            output.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32 || output.Mask != 15)
+            throw std::runtime_error("Expected float4 SV_Target0");
+    } else {
+        for (UINT i = 0; i < desc.InputParameters; ++i) {
+            D3D12_SIGNATURE_PARAMETER_DESC input{};
+            CheckHr(reflection->GetInputParameterDesc(i, &input), "Vertex input");
+            const unsigned mask = _stricmp(input.SemanticName, "POSITION") == 0 ? 7 :
+                _stricmp(input.SemanticName, "COLOR") == 0 ? 15 :
+                _stricmp(input.SemanticName, "TEXCOORD") == 0 ? 3 : 0;
+            if (input.SemanticIndex || !mask || input.Mask != mask || input.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32)
+                throw std::runtime_error(std::string("Invalid vertex input: ") + input.SemanticName);
+        }
+    }
+}
+
 D3D12_RESOURCE_DESC BufferDesc(UINT64 size) {
     D3D12_RESOURCE_DESC desc{}; desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = size; desc.Height = 1; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
@@ -129,7 +194,12 @@ bool D3D12Adapter::Initialize(HWND hwnd, int width, int height) {
     if (!CreateRenderTargets()) return false;
     if (!CreateDepthStencil()) return false;
     if (!CreateRootSignature()) return false;
-    if (!CreatePipelineState()) return false;
+    const auto& pipeline = GetPipeline({});
+    if (!pipeline.state) {
+        LOG_ERROR(pipeline.error);
+        return false;
+    }
+    m_defaultPipeline = pipeline.state.Get();
     if (!CreateGeometry()) return false;
     
     m_viewport.TopLeftX = 0.0f;
@@ -168,6 +238,8 @@ void D3D12Adapter::Shutdown() {
     m_boundTexture.reset(); m_whiteTexture.reset();
     for (auto& assets : m_frameAssets) assets.clear();
     m_pendingUploads.clear(); m_uploads.clear();
+    m_defaultPipeline = m_boundPipeline = nullptr;
+    m_pipelines.clear();
     
     if (m_fenceEvent) {
         CloseHandle(m_fenceEvent);
@@ -421,7 +493,23 @@ bool D3D12Adapter::CreateRootSignature() {
     return true;
 }
 
-bool D3D12Adapter::CreatePipelineState() {
+const D3D12Adapter::Pipeline& D3D12Adapter::GetPipeline(const PipelineKey& key) {
+    auto [it, inserted] = m_pipelines.try_emplace(key);
+    if (inserted) {
+        ZoneScopedN("Material.CreatePSO");
+        try {
+            it->second.state = CreatePipelineState(key);
+        } catch (const std::exception& e) {
+            it->second.error = (key.shader.empty() ? "builtin" : key.shader) + ": " + e.what();
+        }
+    }
+    return it->second;
+}
+
+ComPtr<ID3D12PipelineState> D3D12Adapter::CreatePipelineState(const PipelineKey& key) {
+    static_assert(offsetof(ObjectConstants, lighting) == 144 && offsetof(ObjectConstants, tint) == 160 &&
+        sizeof(ObjectConstants) == 176, "HLSL constant layout");
+    static_assert(offsetof(Vertex, uv) == 28 && offsetof(AssetVertex, uv) == 28, "HLSL vertex layout");
     const char* shaderCode = R"(
         cbuffer ObjectConstants : register(b0)
         {
@@ -429,6 +517,8 @@ bool D3D12Adapter::CreatePipelineState() {
             float4x4 gWorld;
             float4 gObjectColor;
             float gLighting;
+            float gUvScale;
+            float4 gTint;
         };
         Texture2D gTexture : register(t0);
         SamplerState gSampler : register(s0);
@@ -453,8 +543,8 @@ bool D3D12Adapter::CreatePipelineState() {
             VertexOut vout;
             vout.PosH = mul(float4(vin.PosL, 1.0f), gWorldViewProj);
             vout.PosW = mul(float4(vin.PosL, 1.0f), gWorld).xyz;
-            vout.Color = vin.Color * gObjectColor;
-            vout.UV = vin.UV;
+            vout.Color = vin.Color * gObjectColor * gTint;
+            vout.UV = vin.UV * gUvScale;
             return vout;
         }
         
@@ -471,33 +561,39 @@ bool D3D12Adapter::CreatePipelineState() {
         }
     )";
     
-    ComPtr<ID3DBlob> vertexShader;
-    ComPtr<ID3DBlob> pixelShader;
-    ComPtr<ID3DBlob> errors;
-    
+    std::string source;
+    if (!key.shader.empty()) {
+        std::ifstream file(std::filesystem::u8path(key.shader), std::ios::binary | std::ios::ate);
+        if (!file) throw std::runtime_error("Cannot open HLSL shader");
+        const auto length = file.tellg();
+        if (length <= 0 || length > 1024 * 1024) throw std::runtime_error("Expected 1..1048576 shader bytes");
+        source.resize(static_cast<size_t>(length));
+        file.seekg(0);
+        if (!file.read(source.data(), static_cast<std::streamsize>(source.size())))
+            throw std::runtime_error("Cannot read HLSL shader");
+        if (source.find('\0') != std::string::npos) throw std::runtime_error("Invalid HLSL text");
+        shaderCode = source.c_str();
+    }
+
     UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
 #ifdef _DEBUG
     compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
 #endif
-    
-    if (FAILED(D3DCompile(shaderCode, strlen(shaderCode), nullptr, nullptr, nullptr, 
-        "VS", "vs_5_0", compileFlags, 0, &vertexShader, &errors))) {
-        if (errors) {
-            LOG_ERROR("Vertex shader compilation failed: " + 
-                std::string((char*)errors->GetBufferPointer()));
+    const auto compile = [&](const char* entry, const char* profile) {
+        ComPtr<ID3DBlob> bytes, errors;
+        const auto result = D3DCompile(shaderCode, std::strlen(shaderCode), key.shader.c_str(),
+            nullptr, nullptr, entry, profile, compileFlags, 0, &bytes, &errors);
+        if (FAILED(result)) {
+            const auto message = errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()),
+                errors->GetBufferSize()) : "Compilation failed";
+            throw std::runtime_error(std::string(entry) + ": " + message);
         }
-        return false;
-    }
-    
-    if (FAILED(D3DCompile(shaderCode, strlen(shaderCode), nullptr, nullptr, nullptr, 
-        "PS", "ps_5_0", compileFlags, 0, &pixelShader, &errors))) {
-        if (errors) {
-            LOG_ERROR("Pixel shader compilation failed: " + 
-                std::string((char*)errors->GetBufferPointer()));
-        }
-        return false;
-    }
-    
+        if (!key.shader.empty()) ValidateMaterialShader(bytes.Get(), entry[0] == 'V');
+        return bytes;
+    };
+    const auto vertexShader = compile("VS", "vs_5_0");
+    const auto pixelShader = compile("PS", "ps_5_0");
+
     D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, 
           D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -516,11 +612,23 @@ bool D3D12Adapter::CreatePipelineState() {
     psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
     psoDesc.RasterizerState.FrontCounterClockwise = FALSE;
     psoDesc.RasterizerState.DepthClipEnable = TRUE;
-    psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    psoDesc.DepthStencilState.DepthEnable = TRUE;
-    psoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    auto& target = psoDesc.BlendState.RenderTarget[0];
+    target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    target.BlendEnable = key.blend;
+    target.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    target.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    target.BlendOp = D3D12_BLEND_OP_ADD;
+    target.SrcBlendAlpha = D3D12_BLEND_ONE;
+    target.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+    target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    target.LogicOp = D3D12_LOGIC_OP_NOOP;
+    psoDesc.DepthStencilState.DepthEnable = key.depthTest;
+    psoDesc.DepthStencilState.DepthWriteMask = key.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
     psoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
     psoDesc.DepthStencilState.StencilEnable = FALSE;
+    psoDesc.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+    psoDesc.DepthStencilState.BackFace = psoDesc.DepthStencilState.FrontFace;
     psoDesc.SampleMask = UINT_MAX;
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     psoDesc.NumRenderTargets = 1;
@@ -528,12 +636,9 @@ bool D3D12Adapter::CreatePipelineState() {
     psoDesc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
     psoDesc.SampleDesc.Count = 1;
     
-    if (FAILED(m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineState)))) {
-        LOG_ERROR("Failed to create pipeline state");
-        return false;
-    }
-    
-    return true;
+    ComPtr<ID3D12PipelineState> pipeline;
+    CheckHr(m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pipeline)), "CreateGraphicsPipelineState");
+    return pipeline;
 }
 
 bool D3D12Adapter::CreateGeometry() {
@@ -681,6 +786,8 @@ bool D3D12Adapter::UpdateConstantBuffer() {
         XMStoreFloat4x4(&m_objectConstants.world, XMMatrixTranspose(m_modelMatrix));
         m_objectConstants.objectColor = m_currentColor;
         m_objectConstants.lighting = 0.0f;
+        m_objectConstants.uvScale = 1.0f;
+        m_objectConstants.tint = {1, 1, 1, 1};
     }
     m_prepared = false;
     
@@ -701,7 +808,9 @@ void D3D12Adapter::BeginFrame() {
     m_currentObjectIndex = 0;
     
     CheckHr(m_commandAllocators[m_frameIndex]->Reset(), "Reset allocator");
-    CheckHr(m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), m_pipelineState.Get()), "Reset command list");
+    CheckHr(m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), m_defaultPipeline), "Reset command list");
+    m_boundPipeline = m_defaultPipeline;
+    m_pipelineSwitches = 0;
     m_recording = true; m_prepared = false;
     m_boundTexture.reset(); // Root tables must be recorded again after a command-list reset.
     
@@ -781,7 +890,7 @@ void D3D12Adapter::Resize(int width, int height) {
 }
 
 void D3D12Adapter::SetModelMatrix(const XMMATRIX& model) {
-    m_prepared = false;
+    if (m_recording) ResetMaterialBinding();
     m_modelMatrix = model;
 }
 
@@ -873,7 +982,7 @@ void D3D12Adapter::SetObjectTransform(float x, float y, float scale, float rotat
     XMMATRIX rotationMatrix = XMMatrixRotationZ(rotation);
     XMMATRIX translationMatrix = XMMatrixTranslation(x, y, 0.0f);
     
-    m_modelMatrix = scaleMatrix * rotationMatrix * translationMatrix;
+    SetModelMatrix(scaleMatrix * rotationMatrix * translationMatrix);
 }
 
 void D3D12Adapter::WaitForGpu() {
@@ -919,7 +1028,7 @@ void D3D12Adapter::DrawUIRect(float x, float y, float width, float height, float
     
     XMMATRIX identityMatrix = XMMatrixIdentity();
     m_modelMatrix = identityMatrix;
-    BindTexture({});
+    ResetMaterialBinding();
     if (!UpdateConstantBuffer()) return;
     
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -939,15 +1048,52 @@ Matrix4 D3D12Adapter::GetViewProjection() const {
     std::memcpy(result.data(), &matrix, sizeof(matrix)); return result;
 }
 
-void D3D12Adapter::SetPreparedObject(const PreparedObject& object) {
+size_t D3D12Adapter::PipelineCount() const {
+    return std::count_if(m_pipelines.begin(), m_pipelines.end(),
+        [](const auto& entry) { return entry.second.state.Get() != nullptr; });
+}
+
+void D3D12Adapter::ClearMaterialPipelines() {
+    // Called during editor update, before the next command list starts recording.
+    WaitForGpu();
+    for (auto it = m_pipelines.begin(); it != m_pipelines.end();) {
+        if (it->second.state.Get() == m_defaultPipeline) ++it;
+        else it = m_pipelines.erase(it);
+    }
+    m_boundPipeline = nullptr;
+}
+
+void D3D12Adapter::ResetMaterialBinding() {
+    m_prepared = false;
+    if (m_boundPipeline != m_defaultPipeline) {
+        m_commandList->SetPipelineState(m_defaultPipeline);
+        m_boundPipeline = m_defaultPipeline;
+        ++m_pipelineSwitches;
+    }
+    BindTexture({});
+}
+
+const std::string& D3D12Adapter::BindMaterial(const PreparedObject& object, const Material& material,
+    const std::shared_ptr<GpuAsset>& texture) {
+    const auto& pipeline = GetPipeline(material.pipeline);
+    auto* state = pipeline.state ? pipeline.state.Get() : m_defaultPipeline;
+    if (state != m_boundPipeline) {
+        m_commandList->SetPipelineState(state);
+        m_boundPipeline = state;
+        ++m_pipelineSwitches;
+    }
+    BindTexture(pipeline.state ? texture : nullptr);
     XMFLOAT4X4 matrix;
     std::memcpy(&matrix, object.worldViewProjection.data(), sizeof(matrix));
     XMStoreFloat4x4(&m_objectConstants.worldViewProj, XMMatrixTranspose(XMLoadFloat4x4(&matrix)));
     std::memcpy(&matrix, object.world.data(), sizeof(matrix));
     XMStoreFloat4x4(&m_objectConstants.world, XMMatrixTranspose(XMLoadFloat4x4(&matrix)));
-    m_objectConstants.objectColor = XMFLOAT4(object.color.data());
-    m_objectConstants.lighting = 1.0f;
+    m_objectConstants.objectColor = pipeline.state ? XMFLOAT4(object.color.data()) : XMFLOAT4(1, 0.2f, 0.8f, 1);
+    m_objectConstants.lighting = pipeline.state ? material.lighting : 1.0f;
+    m_objectConstants.uvScale = pipeline.state ? material.uvScale : 1.0f;
+    m_objectConstants.tint = pipeline.state ? XMFLOAT4(material.tint.data()) : XMFLOAT4(1, 1, 1, 1);
     m_prepared = true;
+    return pipeline.error;
 }
 
 void D3D12Adapter::BindTexture(const std::shared_ptr<GpuAsset>& texture) {

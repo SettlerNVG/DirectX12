@@ -398,6 +398,11 @@ void EditorGUI::CreateMainMenuBar(World* world) {
     if (!ImGui::BeginMainMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("New Level", nullptr, false, !m_isPlayMode)) NewScene(world);
+        if (ImGui::MenuItem("Open Materials Demo", nullptr, false, CanEditScene())) {
+            const auto path = std::filesystem::exists("Assets/Materials/Showcase.json") ?
+                "Assets/Materials/Showcase.json" : "src/AID5.1/Assets/Materials/Showcase.json";
+            LoadScene(world, path);
+        }
         if (ImGui::MenuItem("Open Saved Level", nullptr, false, !m_isPlayMode)) LoadScene(world, "saved_scene.json");
         if (ImGui::MenuItem("Open Relay Station", nullptr, false, !m_isPlayMode && m_scripts)) OpenShowcase(world);
         ImGui::Separator();
@@ -472,6 +477,7 @@ void EditorGUI::CreateDockSpace() {
         ImGui::DockBuilderDockWindow("Console", bottom);
         ImGui::DockBuilderDockWindow("Lab 1 - Job System", bottom);
         ImGui::DockBuilderDockWindow("Lab 2 - Scripting", bottom);
+        if (m_labInteractive) ImGui::DockBuilderDockWindow("Lab 3 - Materials", bottom);
         ImGui::DockBuilderFinish(workspace);
     }
     ImGui::DockSpace(workspace, ImVec2(0, 0), flags);
@@ -700,8 +706,20 @@ void EditorGUI::CreateInspector(World* world) {
                     };
 
                     drawAssetCombo("Mesh", AssetType::Mesh, meshRenderer->meshAssetPath);
-                    drawAssetCombo("Texture", AssetType::Texture, meshRenderer->textureAssetPath);
-                    ImGui::TextDisabled("Shader: built-in textured pipeline");
+                    ImGui::BeginDisabled(!CanEditScene());
+                    drawAssetCombo("Material", AssetType::Material, meshRenderer->materialAssetPath);
+                    ImGui::EndDisabled();
+                    if (meshRenderer->materialAssetPath.empty()) {
+                        drawAssetCombo("Texture", AssetType::Texture, meshRenderer->textureAssetPath);
+                        ImGui::TextDisabled("Built-in shader");
+                    } else if (m_renderSystem) {
+                        const auto& error = m_renderSystem->MaterialError(meshRenderer->materialAssetPath);
+                        if (!error.empty()) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.4f, 1));
+                            ImGui::TextWrapped("%s: %s", meshRenderer->materialAssetPath.c_str(), error.c_str());
+                            ImGui::PopStyleColor();
+                        }
+                    }
                     if (meshRenderer->meshResource) {
                         ImGui::Text("Mesh status: %s", ResourceStateName(meshRenderer->meshResource->state));
                         if (!meshRenderer->meshResource->error.empty()) ImGui::TextWrapped("%s", meshRenderer->meshResource->error.c_str());
@@ -981,17 +999,19 @@ void EditorGUI::CreateAssetBrowser(World* world) {
                     draw->PopClipRect();
                     if (clicked || (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))) selection = asset.path;
                     if (hovered) {
-                        auto* selectedMesh = m_hasSelectedEntity && !m_isPlayMode &&
-                            (asset.type == AssetType::Mesh || asset.type == AssetType::Texture)
+                        auto* selectedMesh = m_hasSelectedEntity && CanEditScene() &&
+                            (asset.type == AssetType::Mesh || asset.type == AssetType::Texture || asset.type == AssetType::Material)
                             ? world->GetComponent<MeshRenderer>(m_selectedEntity) : nullptr;
                         ImGui::BeginTooltip();
                         ImGui::TextUnformatted(asset.path.c_str());
                         if (selectedMesh) ImGui::TextDisabled("Double-click to assign to the selected object");
                         ImGui::EndTooltip();
                         if (selectedMesh && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                            auto& path = asset.type == AssetType::Mesh ? selectedMesh->meshAssetPath : selectedMesh->textureAssetPath;
-                            if (path != asset.path) {
+                            auto& path = asset.type == AssetType::Mesh ? selectedMesh->meshAssetPath :
+                                asset.type == AssetType::Material ? selectedMesh->materialAssetPath : selectedMesh->textureAssetPath;
+                            if (path != asset.path || (asset.type == AssetType::Texture && !selectedMesh->materialAssetPath.empty())) {
                                 RecordComponentEdit(*selectedMesh);
+                                if (asset.type == AssetType::Texture) selectedMesh->materialAssetPath.clear();
                                 path = asset.path;
                             }
                         }
@@ -1450,6 +1470,7 @@ void EditorGUI::SaveScene(World* world, const char* path) {
                  << ", \"visible\": " << (mesh->visible ? "true" : "false")
                  << ", \"meshAssetPath\": \"" << EscapeJsonString(mesh->meshAssetPath) << "\""
                  << ", \"textureAssetPath\": \"" << EscapeJsonString(mesh->textureAssetPath) << "\""
+                 << ", \"materialAssetPath\": \"" << EscapeJsonString(mesh->materialAssetPath) << "\""
                  << ", \"shaderAssetPath\": \"" << EscapeJsonString(mesh->shaderAssetPath) << "\""
                  << ", \"color\": ";
             WriteVec4(file, mesh->color);
@@ -1674,6 +1695,17 @@ void EditorGUI::PumpSceneLoad(World* world) {
 
 void EditorGUI::CreateLabPanel() {
     if (!m_jobs || !m_resources || !m_renderSystem) return;
+    if (m_labInteractive && ImGui::Begin("Lab 3 - Materials")) {
+        ImGui::Text("PSOs: %zu | Switches: %zu | Draws: %d", m_renderer->PipelineCount(),
+            m_renderer->PipelineSwitches(), m_renderSystem->GetLastRenderedCount());
+        if (ImGui::Button("Refresh materials")) {
+            m_renderSystem->RefreshMaterials();
+            ResourceCatalog::GetInstance().Refresh();
+        }
+        ImGui::TextWrapped("File > Open Materials Demo. Choose a .mat in Details or double-click it in Content Browser.");
+        ImGui::TextDisabled("Refresh after changing a material or shader.");
+    }
+    if (m_labInteractive) ImGui::End();
     if (ImGui::Begin("Lab 1 - Job System")) {
         const auto jobs = m_jobs->GetStats(); const auto resources = m_resources->GetStats();
         ImGui::Text("Workers: %zu compute / %zu streaming", jobs.computeWorkers, jobs.streamingWorkers);

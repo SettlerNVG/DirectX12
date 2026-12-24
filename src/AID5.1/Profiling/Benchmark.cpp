@@ -16,7 +16,7 @@ void BenchmarkRecorder::Write() const {
     if (!file) throw std::runtime_error("Cannot write benchmark CSV");
     file << "mode,frame,frame_ms,update_ms,render_ms,render_prepare_ms,snapshot_ms,render_submit_ms,resource_pump_ms,queued_jobs,active_jobs,pending_resources,ready_resources,failed_resources,entities,compute_workers,stream_workers,warmup_frames,load_frame,vsync,elapsed_ms\n";
     file << std::fixed << std::setprecision(6);
-    const char* mode = m_options.baseline ? "baseline" : m_options.serialRenderPreparation ? "streaming-only" : "jobs";
+    const char* mode = m_options.materialBenchmark ? "materials" : m_options.baseline ? "baseline" : m_options.serialRenderPreparation ? "streaming-only" : "jobs";
     for (const auto& sample : m_samples) {
         file << mode << ',' << sample.frame << ',' << sample.frameMs << ',' << sample.updateMs << ',' << sample.renderMs
              << ',' << sample.prepareMs << ',' << sample.snapshotMs << ',' << sample.submitMs << ',' << sample.pumpMs << ',' << sample.queuedJobs << ',' << sample.activeJobs

@@ -108,6 +108,7 @@
     <ClCompile Include="Resources\AssetLoader.cpp" />
     <ClCompile Include="Resources\ResourceManager.cpp" />
     <ClCompile Include="Resources\SceneLoader.cpp" />
+    <ClCompile Include="Rendering\Material.cpp" />
     <ClCompile Include="Rendering\RenderPreparation.cpp" />
     <ClCompile Include="Profiling\Benchmark.cpp" />
     <ClCompile Include="ThirdParty\tracy\public\TracyClient.cpp" />
@@ -147,6 +148,7 @@
     <ClInclude Include="Resources\AssetData.h" />
     <ClInclude Include="Resources\ResourceManager.h" />
     <ClInclude Include="Resources\SceneLoader.h" />
+    <ClInclude Include="Rendering\Material.h" />
     <ClInclude Include="Rendering\RenderPreparation.h" />
     <ClInclude Include="Profiling\Profiler.h" />
     <ClInclude Include="Profiling\Benchmark.h" />

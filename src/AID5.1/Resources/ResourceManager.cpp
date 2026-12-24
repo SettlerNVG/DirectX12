@@ -125,6 +125,14 @@ void ResourceManager::Shutdown() {
     { std::lock_guard<std::mutex> lock(m_mailbox->mutex); m_mailbox->completed.clear(); }
     m_inFlight = 0;
 }
+void ResourceManager::ForgetFailedTextures() {
+    for (auto it = m_cache.begin(); it != m_cache.end();) {
+        const auto& record = it->second;
+        if (record->kind == ResourceKind::Texture && record->state == ResourceState::Failed)
+            it = m_cache.erase(it);
+        else ++it;
+    }
+}
 void ResourceManager::ClearCache() {
     if (!IsIdle()) throw std::runtime_error("Wait until streaming completes before clearing the cache");
     m_cache.clear();
