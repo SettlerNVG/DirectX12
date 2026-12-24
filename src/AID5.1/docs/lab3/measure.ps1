@@ -35,7 +35,7 @@ $results = foreach ($trial in 1..4) {
             $expectedMode = 'materials'
             $expectedReady = 2
         }
-        $process = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path -ArgumentList $runArgs -PassThru
+        $process = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path -ArgumentList $runArgs -WindowStyle Hidden -PassThru
         if (!$process.WaitForExit(180000)) {
             $process.Kill()
             throw "$mode-$trial timed out"

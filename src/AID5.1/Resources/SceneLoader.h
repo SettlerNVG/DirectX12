@@ -11,6 +11,7 @@ struct SceneMesh {
     std::array<float, 4> color{1,1,1,1};
     std::string mesh, texture, shader, material;
     std::optional<MaterialOverrides> instance;
+    std::vector<MaterialLayer> layers;
 };
 struct SceneRigidbody { float mass = 1; bool gravity = true, kinematic = false; std::array<float, 3> velocity{}; };
 struct SceneCollider { int type = 0; bool trigger = false; std::array<float, 3> halfExtents{0.5f,0.5f,0.5f}, offset{}; };

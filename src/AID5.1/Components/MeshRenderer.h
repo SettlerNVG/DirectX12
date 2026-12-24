@@ -22,6 +22,7 @@ struct MeshRenderer {
     std::string shaderAssetPath;
     std::string materialAssetPath;
     std::optional<MaterialOverrides> instance;
+    std::vector<MaterialLayer> layers;
     ResourceHandle meshResource, textureResource;
     std::string requestedMeshPath, requestedTexturePath;
     uint64_t textureRevision = 0;

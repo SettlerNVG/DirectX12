@@ -1,4 +1,5 @@
 #include "ResourceCatalog.h"
+#include "../Rendering/Material.h"
 #include "../Utils/Logger.h"
 
 #include <algorithm>
@@ -58,9 +59,11 @@ void ResourceCatalog::RefreshSynchronous(const CancelCheck& cancelled) {
         m_projectRoot = ".";
     }
 
+    const auto projectRoot = fs::u8path(m_projectRoot);
+    const auto projectAssets = fs::absolute(projectRoot / "Assets").lexically_normal();
+    const auto renderAssets = LocateRenderAssets(projectRoot);
     const std::vector<std::string> roots = {
-        m_projectRoot + "\\Assets",
-        m_projectRoot + "\\src\\AID5.1\\Assets",
+        projectAssets.u8string(),
         m_projectRoot + "\\Textures",
         m_projectRoot + "\\Shaders",
         m_projectRoot + "\\Models",
@@ -75,6 +78,8 @@ void ResourceCatalog::RefreshSynchronous(const CancelCheck& cancelled) {
     };
 
     if (!m_showcaseRoot.empty()) ScanDirectory(m_showcaseRoot, cancelled);
+    if (renderAssets != projectAssets && (!cancelled || !cancelled()))
+        ScanDirectory(renderAssets.u8string(), cancelled);
     for (const auto& root : roots) {
         if (cancelled && cancelled()) return;
         ScanDirectory(root, cancelled);

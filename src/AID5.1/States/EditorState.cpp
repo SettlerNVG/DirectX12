@@ -356,8 +356,9 @@ void EditorState::CreateBenchmarkScene(size_t count) {
     m_world->AddComponent(m_editorCameraEntity, camera); m_world->AddComponent(m_editorCameraEntity, Tag("Benchmark Camera"));
     const size_t side = static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(count))));
     Entity parent = NULL_ENTITY;
-    const auto materials = m_options.materialBenchmark && !std::filesystem::exists("Assets/Materials") ?
-        "src/AID5.1/Assets/Materials/" : "Assets/Materials/";
+    const auto materials = m_options.materialBenchmark ? LocateRenderAssets() / "Materials" : std::filesystem::path{};
+    const auto checker = (materials / "Checker.mat").u8string();
+    const auto amber = (materials / "Amber.mat").u8string();
     for (size_t i = 0; i < count; ++i) {
         const Entity entity = m_world->CreateEntity();
         Transform transform;
@@ -372,7 +373,7 @@ void EditorState::CreateBenchmarkScene(size_t count) {
         m_world->AddComponent(entity, transform);
         MeshRenderer mesh(PrimitiveType::Cube, {0.3f + 0.05f * float(i % 9), 0.55f, 0.8f, 1});
         if (m_options.materialBenchmark) {
-            mesh.materialAssetPath = std::string(materials) + (i % 2 ? "Checker.mat" : "Amber.mat");
+            mesh.materialAssetPath = i % 2 ? checker : amber;
             mesh.color = {1, 1, 1, 1};
         }
         m_world->AddComponent(entity, mesh);

@@ -1,5 +1,5 @@
 #include "SceneLoader.h"
-#include "../ThirdParty/nlohmann/json.hpp"
+#include "../Rendering/MaterialJson.h"
 #include "../Rendering/RenderPreparation.h"
 #include "../Profiling/Profiler.h"
 #include <cmath>
@@ -24,6 +24,18 @@ float Number(const Json& object, const char* field, float fallback) {
     const float value = object.value(field, fallback);
     if (!std::isfinite(value)) throw std::runtime_error(std::string("Invalid scene number: ") + field);
     return value;
+}
+
+std::string ResourcePath(const Json& object, const char* key, const std::filesystem::path& base) {
+    const auto value = object.value(key, std::string{});
+    if (value.empty()) return value;
+    auto resource = std::filesystem::u8path(value);
+    return (resource.is_absolute() ? resource : base / resource).lexically_normal().u8string();
+}
+
+std::optional<MaterialOverrides> ReadInstance(const Json& object, const std::filesystem::path& base) {
+    if (!object.contains("instance")) return std::nullopt;
+    return ReadMaterialOverrides(object.at("instance"), base);
 }
 
 ScriptBehavior ReadBehavior(const Json& script) {
@@ -65,12 +77,6 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
     document.entities.reserve(entities.size());
     std::unordered_map<uint32_t, size_t> indices;
     const auto base = std::filesystem::absolute(std::filesystem::u8path(path)).parent_path();
-    auto resourcePath = [&](const Json& object, const char* key) {
-        const auto value = object.value(key, std::string{});
-        if (value.empty()) return value;
-        auto resource = std::filesystem::u8path(value);
-        return (resource.is_absolute() ? resource : base / resource).lexically_normal().u8string();
-    };
     for (const auto& object : entities) {
         if (cancelled && cancelled()) throw std::runtime_error("Scene load cancelled");
         SceneEntityData entity; entity.id = object.value("id", static_cast<uint32_t>(document.entities.size() + 1));
@@ -85,35 +91,23 @@ SceneDocument LoadSceneDocument(const std::string& path, const CancelCheck& canc
             const auto& m = object.at("meshRenderer"); SceneMesh mesh;
             mesh.primitive = m.value("primitiveType", 0); if (mesh.primitive < 0 || mesh.primitive > 2) throw std::runtime_error("Invalid primitive type");
             mesh.visible = m.value("visible", true); mesh.color = Vector(m, "color", mesh.color);
-            mesh.mesh = resourcePath(m, "meshAssetPath"); mesh.texture = resourcePath(m, "textureAssetPath"); mesh.shader = resourcePath(m, "shaderAssetPath");
-            mesh.material = resourcePath(m, "materialAssetPath");
-            if (m.contains("instance")) {
-                const auto& data = m.at("instance");
-                if (!data.is_object() || mesh.material.empty()) throw std::runtime_error("Invalid material instance");
-                auto& overrides = mesh.instance.emplace();
-                if (data.contains("albedo")) overrides.albedo = resourcePath(data, "albedo");
-                if (data.contains("tint")) {
-                    overrides.tint = Vector<4>(data, "tint", {});
-                    for (float channel : *overrides.tint)
-                        if (channel < 0 || channel > 1) throw std::runtime_error("Invalid material tint");
-                }
-                if (data.contains("lighting")) {
-                    overrides.lighting = Number(data, "lighting", 1);
-                    if (*overrides.lighting < 0 || *overrides.lighting > 1) throw std::runtime_error("Invalid lighting");
-                }
-                if (data.contains("uvScale")) {
-                    overrides.uvScale = Number(data, "uvScale", 1);
-                    if (*overrides.uvScale <= 0 || *overrides.uvScale > 128) throw std::runtime_error("Invalid UV scale");
-                }
-                if (data.contains("parameters")) {
-                    const auto& params = data.at("parameters");
-                    if (!params.is_object()) throw std::runtime_error("Invalid material parameters");
-                    for (const auto& [key, value] : params.items()) {
-                        if (key.empty() || key.size() > 64 || key.find('\0') != std::string::npos ||
-                            !value.is_number() || !std::isfinite(value.get<float>()))
-                            throw std::runtime_error("Invalid instance parameter");
-                        overrides.scalars[key] = value.get<float>();
-                    }
+            mesh.mesh = ResourcePath(m, "meshAssetPath", base);
+            mesh.texture = ResourcePath(m, "textureAssetPath", base);
+            mesh.shader = ResourcePath(m, "shaderAssetPath", base);
+            mesh.material = ResourcePath(m, "materialAssetPath", base);
+            mesh.instance = ReadInstance(m, base);
+            if (const auto layers = m.find("layers"); layers != m.end()) {
+                if (!layers->is_array()) throw std::runtime_error("Expected a material layer array");
+                for (const auto& data : *layers) {
+                    if (!data.is_object()) throw std::runtime_error("Invalid material layer");
+                    MaterialLayer layer;
+                    layer.materialAssetPath = ResourcePath(data, "materialAssetPath", base);
+                    layer.opacity = Number(data, "opacity", layer.opacity);
+                    layer.instance = ReadInstance(data, base);
+                    if (layer.materialAssetPath.empty() && (!layer.instance || !layer.instance->albedo ||
+                        layer.instance->albedo->empty())) throw std::runtime_error("Missing material or texture for layer");
+                    if (layer.opacity < 0 || layer.opacity > 1) throw std::runtime_error("Invalid layer opacity");
+                    mesh.layers.push_back(std::move(layer));
                 }
             }
             entity.mesh = std::move(mesh);

@@ -9,6 +9,7 @@
 #include <vector>
 #include <functional>
 #include <unordered_map>
+#include "../Components/MeshRenderer.h"
 #include "../Jobs/JobSystem.h"
 #include "../Resources/ResourceManager.h"
 #include "../Resources/SceneLoader.h"
@@ -18,6 +19,8 @@ class World;
 class RenderAdapter;
 class RenderSystem;
 class ScriptSystem;
+struct AssetInfo;
+struct ImGuiTextFilter;
 struct ImGui_ImplDX12_InitInfo;
 
 // Главный класс редактора ImGui
@@ -82,7 +85,15 @@ private:
     
     // Создание панелей
     void CreateSceneHierarchy(World* world);
-    void CreateScriptAssets();
+    void CreateScriptAssets(const ImGuiTextFilter& filter);
+    void HandleMaterialAsset(const AssetInfo& asset, bool clicked);
+    void AcceptObjectDrop(World& world, uint32_t entity);
+    void PumpMeshDrops(World& world);
+    void OpenMaterialPreview(const std::string& path, const MeshRenderer* source = nullptr);
+    bool CreateMaterialPreview(World& world);
+    void EditMaterialParameters(MeshRenderer& mesh, const std::string& path,
+        std::optional<MaterialOverrides>& instance, bool preview, bool layer = false);
+    void EditMaterialLayers(MeshRenderer& mesh, bool preview);
     void DragScript(const ScriptBehavior& asset);
     void HandleScriptOpen(const std::string& file);
     void CreateScriptInspector(World& world);
@@ -142,6 +153,20 @@ private:
     size_t m_editCursor = 0;
     uint32_t m_editControl = 0;
     uint32_t m_gizmoEditEntity = 0;
+
+    struct MeshDrop {
+        ResourceHandle resource;
+        DirectX::XMFLOAT3 position;
+    };
+    std::vector<MeshDrop> m_meshDrops;
+
+    struct MaterialPreview {
+        MeshRenderer mesh;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        float yaw = 0.3f, pitch = -0.15f, distance = 3.9f;
+        bool open = false, focus = false, visible = false;
+    } m_preview;
     
     // Режим редактора
     bool m_isPlayMode;

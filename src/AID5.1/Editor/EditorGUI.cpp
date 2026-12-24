@@ -15,7 +15,7 @@
 #include "../Resources/ResourceCatalog.h"
 #include "../Resources/CreateSceneEntity.h"
 #include "../Scripting/ScriptSystem.h"
-#include "../ThirdParty/nlohmann/json.hpp"
+#include "../Rendering/MaterialJson.h"
 #include "../Utils/Logger.h"
 #include "../Rendering/D3D12Adapter.h"
 
@@ -44,6 +44,9 @@ namespace {
 const ImVec4 Amber(0.98f, 0.68f, 0.30f, 1.0f);
 const ImVec4 Muted(0.55f, 0.63f, 0.70f, 1.0f);
 constexpr char ScriptAssetPayload[] = "AID_SCRIPT_ASSET";
+constexpr char MaterialAssetPayload[] = "AID_MATERIAL_ASSET";
+constexpr char TextureAssetPayload[] = "AID_TEXTURE_ASSET";
+constexpr char MeshAssetPayload[] = "AID_MESH_ASSET";
 
 bool OpenInTextEditor(HWND owner, const std::filesystem::path& source) {
     std::error_code error;
@@ -90,6 +93,76 @@ bool DrawAssetCard(const char* type, const char* name, ImU32 tint, bool selected
     draw->AddText(ImVec2(position.x + 9, position.y + 38), IM_COL32(224, 232, 240, 255), name);
     draw->PopClipRect();
     return clicked;
+}
+
+bool OpenOutlinerFolder(const char* name, size_t count, bool defaultOpen) {
+    auto flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding;
+    if (defaultOpen) flags |= ImGuiTreeNodeFlags_DefaultOpen;
+    const bool open = ImGui::TreeNodeEx(name, flags, "      %s  (%zu)", name, count);
+    if (ImGui::IsItemVisible()) {
+        const auto min = ImGui::GetItemRectMin();
+        const float x = min.x + ImGui::GetTreeNodeToLabelSpacing();
+        const float y = (min.y + ImGui::GetItemRectMax().y) * 0.5f - 6;
+        auto* draw = ImGui::GetWindowDrawList();
+        const auto color = ImGui::GetColorU32(Amber);
+        draw->AddRectFilled(ImVec2(x, y), ImVec2(x + 7, y + 4), color, 1.0f);
+        draw->AddRectFilled(ImVec2(x, y + 2), ImVec2(x + 16, y + 12), color, 2.0f);
+    }
+    return open;
+}
+
+std::optional<std::string> ChooseAsset(const char* label, AssetType type, const std::string& path,
+    const char* emptyLabel = "None", bool allowNone = true) {
+    const auto name = path.empty() ? std::string(emptyLabel) : std::filesystem::u8path(path).filename().u8string();
+    if (!ImGui::BeginCombo(label, name.c_str())) return {};
+
+    std::optional<std::string> choice;
+    if (allowNone && !path.empty() && ImGui::Selectable("None")) choice = "";
+    for (const auto* asset : ResourceCatalog::GetInstance().GetAssetsByType(type)) {
+        ImGui::PushID(asset->path.c_str());
+        const bool selected = path == asset->path;
+        if (ImGui::Selectable(asset->name.c_str(), selected) && !selected) choice = asset->path;
+        if (selected) ImGui::SetItemDefaultFocus();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", asset->path.c_str());
+        ImGui::PopID();
+    }
+    ImGui::EndCombo();
+    return choice;
+}
+
+std::optional<std::string> DroppedAsset(const char* type) {
+    const auto* payload = ImGui::AcceptDragDropPayload(type);
+    if (!payload || !payload->IsDelivery() || payload->DataSize <= 0) return {};
+    return std::string(static_cast<const char*>(payload->Data), static_cast<size_t>(payload->DataSize));
+}
+
+bool DragAsset(const AssetInfo& asset, const char* type) {
+    if (!ImGui::BeginDragDropSource()) return false;
+    ImGui::SetDragDropPayload(type, asset.path.data(), asset.path.size(), ImGuiCond_Once);
+    ImGui::TextUnformatted(asset.name.c_str());
+    ImGui::EndDragDropSource();
+    return true;
+}
+
+bool DoubleClick(bool clicked) {
+    const auto& io = ImGui::GetIO();
+    return clicked && io.MouseReleased[ImGuiMouseButton_Left] && io.MouseClickedLastCount[ImGuiMouseButton_Left] == 2;
+}
+
+void SetBaseTexture(MeshRenderer& mesh, std::string path) {
+    if (mesh.materialAssetPath.empty()) {
+        mesh.textureAssetPath = std::move(path);
+        if (mesh.instance) mesh.instance->albedo.reset();
+    } else {
+        if (!mesh.instance) mesh.instance.emplace();
+        mesh.instance->albedo = std::move(path);
+    }
+}
+
+void AddTextureLayer(MeshRenderer& mesh, std::string path) {
+    MaterialLayer layer;
+    layer.instance.emplace().albedo = std::move(path);
+    mesh.layers.push_back(std::move(layer));
 }
 
 DirectX::XMMATRIX ParentMatrix(const World& world, Entity entity) {
@@ -266,6 +339,7 @@ bool EditorGUI::Initialize(HWND hwnd, RenderAdapter* renderer) {
     initInfo.SrvDescriptorAllocFn = &EditorGUI::AllocateImGuiSrvDescriptor;
     initInfo.SrvDescriptorFreeFn = &EditorGUI::FreeImGuiSrvDescriptor;
     initInfo.UserData = this;
+    if (m_labInteractive) AllocateImGuiSrvDescriptor(&initInfo, &m_preview.cpu, &m_preview.gpu);
 
     if (!ImGui_ImplDX12_Init(&initInfo)) {
         LOG_ERROR("Failed to initialize ImGui DirectX 12 backend");
@@ -297,6 +371,7 @@ void EditorGUI::Shutdown() {
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     m_imguiSrvDescriptorUsed.clear();
+    m_preview = {};
     
     m_initialized = false;
     LOG_INFO("EditorGUI shutdown complete");
@@ -347,6 +422,7 @@ void EditorGUI::FreeImGuiSrvDescriptor(ImGui_ImplDX12_InitInfo* info,
 void EditorGUI::Update(World* world, float deltaTime) {
     if (!m_initialized || !world) return;
     PumpSceneLoad(world);
+    PumpMeshDrops(*world);
     
     // Обновляем статистику FPS
     m_frameTime = deltaTime * 1000.0f; // в миллисекундах
@@ -405,12 +481,11 @@ void EditorGUI::Update(World* world, float deltaTime) {
         CreateAssetBrowser(world);
     }
     
-    // Показываем demo окно если нужно
-    // Обрабатываем Gizmo
-    HandleGizmo(world);
+    const bool editingMaterial = CreateMaterialPreview(*world);
+    if (!editingMaterial) HandleGizmo(world);
     if (m_editControl != ImGui::GetActiveID()) m_editControl = 0;
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) m_gizmoEditEntity = NULL_ENTITY;
-    HandleEditShortcuts(world);
+    if (!editingMaterial) HandleEditShortcuts(world);
 }
 
 void EditorGUI::Render() {
@@ -422,7 +497,17 @@ void EditorGUI::Render() {
     // Получаем command list от рендера для отрисовки ImGui
     auto* d3d12Adapter = dynamic_cast<D3D12Adapter*>(m_renderer);
     if (m_dx12BackendInitialized && d3d12Adapter && d3d12Adapter->GetCommandList()) {
-        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), d3d12Adapter->GetCommandList());
+        if (m_preview.visible) {
+            const DirectX::XMFLOAT3 eye{0, 0.18f * m_preview.distance, -m_preview.distance};
+            d3d12Adapter->BeginMaterialPreview(m_preview.cpu, eye);
+            m_renderSystem->DrawMaterialPreview(m_preview.mesh, *d3d12Adapter,
+                m_preview.yaw, m_preview.pitch, eye);
+            d3d12Adapter->EndMaterialPreview();
+        }
+        auto* list = d3d12Adapter->GetCommandList();
+        ID3D12DescriptorHeap* heaps[] = {d3d12Adapter->GetSRVHeap()};
+        list->SetDescriptorHeaps(1, heaps);
+        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
     }
     
     // Update and Render additional Platform Windows
@@ -448,16 +533,11 @@ void EditorGUI::CreateMainMenuBar(World* world) {
     if (!ImGui::BeginMainMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("New Level", nullptr, false, !m_isPlayMode)) NewScene(world);
-        if (ImGui::MenuItem("Open Materials Demo", nullptr, false, CanEditScene())) {
-            const auto path = std::filesystem::exists("Assets/Materials/Showcase.json") ?
-                "Assets/Materials/Showcase.json" : "src/AID5.1/Assets/Materials/Showcase.json";
-            LoadScene(world, path);
-        }
         if (ImGui::MenuItem("Open Saved Level", nullptr, false, !m_isPlayMode)) LoadScene(world, "saved_scene.json");
         if (ImGui::MenuItem("Open Relay Station", nullptr, false, !m_isPlayMode && m_scripts)) OpenShowcase(world);
         ImGui::Separator();
-        if (ImGui::MenuItem("Save Level", nullptr, false, !m_isPlayMode)) SaveScene(world, "saved_scene.json");
-        if (ImGui::MenuItem("Save Copy", nullptr, false, !m_isPlayMode)) SaveScene(world, "saved_scene_as.json");
+        if (ImGui::MenuItem("Save Level", nullptr, false, !m_isPlayMode && m_meshDrops.empty())) SaveScene(world, "saved_scene.json");
+        if (ImGui::MenuItem("Save Copy", nullptr, false, !m_isPlayMode && m_meshDrops.empty())) SaveScene(world, "saved_scene_as.json");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit")) {
@@ -552,83 +632,183 @@ void EditorGUI::CreateDockSpace() {
 
 void EditorGUI::CreateSceneHierarchy(World* world) {
     if (ImGui::Begin("Outliner", &m_showSceneHierarchy)) {
-        CreateScriptAssets();
         static ImGuiTextFilter filter;
         filter.Draw("##FindEntity", -FLT_MIN);
         if (!filter.IsActive() && ImGui::IsItemVisible() && !ImGui::IsItemActive()) {
             const auto min = ImGui::GetItemRectMin();
-            ImGui::GetWindowDrawList()->AddText(ImVec2(min.x + 9, min.y + 5), ImGui::GetColorU32(Muted), "Search entities");
+            ImGui::GetWindowDrawList()->AddText(ImVec2(min.x + 9, min.y + 5), ImGui::GetColorU32(Muted), "Search scene and assets");
         }
-        const auto& all = world->GetAllEntities();
-        std::vector<Entity> matched;
-        if (filter.IsActive()) {
-            for (Entity id : all) {
-                const auto* tag = world->GetComponent<Tag>(id);
-                if (filter.PassFilter(tag ? tag->name.c_str() : "Entity")) matched.push_back(id);
-            }
+
+        struct Folder {
+            const char* name;
+            std::vector<Entity> entities;
+        };
+        Folder gameplay{"Gameplay"}, cameras{"Cameras"}, meshes{"Meshes"}, primitives{"Primitives"}, other{"Other objects"};
+        for (const Entity id : world->GetAllEntities()) {
+            const auto* tag = world->GetComponent<Tag>(id);
+            if (!filter.PassFilter(tag ? tag->name.c_str() : "Entity")) continue;
+
+            if (world->HasComponent<Camera>(id)) cameras.entities.push_back(id);
+            else if (world->HasComponent<ScriptBehaviors>(id)) gameplay.entities.push_back(id);
+            else if (const auto* mesh = world->GetComponent<MeshRenderer>(id)) {
+                auto& folder = mesh->meshAssetPath.empty() ? primitives : meshes;
+                folder.entities.push_back(id);
+            } else other.entities.push_back(id);
         }
-        const auto& visible = filter.IsActive() ? matched : all;
-        ImGui::TextDisabled("%zu %s", visible.size(), visible.size() == 1 ? "entity" : "entities");
-        if (ImGui::BeginTable("##Entities", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
-            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 63.0f);
-            ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(visible.size()));
-            while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-                const Entity id = visible[static_cast<size_t>(row)];
-                const auto* tag = world->GetComponent<Tag>(id);
-                const auto* hierarchy = world->GetComponent<Hierarchy>(id);
-                const auto name = tag ? tag->name : "Entity " + std::to_string(id);
-                const auto* mesh = world->GetComponent<MeshRenderer>(id);
-                const char* type = world->HasComponent<ScriptBehaviors>(id) ? "Script" : world->HasComponent<Camera>(id) ? "Camera" :
-                    mesh ? (mesh->meshAssetPath.empty() ? "Primitive" : "Mesh") : "Entity";
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::PushID(static_cast<int>(id));
-                const bool child = hierarchy && hierarchy->HasParent();
-                if (child) ImGui::Indent();
-                if (ImGui::Selectable(name.c_str(), m_hasSelectedEntity && id == m_selectedEntity, ImGuiSelectableFlags_SpanAllColumns)) {
-                    m_selectedEntity = id;
-                    m_hasSelectedEntity = true;
+
+        if (ImGui::BeginChild("##OutlinerItems")) {
+            ImGui::PushID(filter.IsActive() ? "Filtered" : "Scene");
+            CreateScriptAssets(filter);
+            if (m_labInteractive) {
+                auto materials = ResourceCatalog::GetInstance().GetAssetsByType(AssetType::Material);
+                materials.erase(std::remove_if(materials.begin(), materials.end(), [&](const AssetInfo* asset) {
+                    return !filter.PassFilter(asset->name.c_str());
+                }), materials.end());
+                if ((!materials.empty() || !filter.IsActive()) &&
+                    OpenOutlinerFolder("Materials", materials.size(), filter.IsActive())) {
+                    if (materials.empty()) ImGui::TextDisabled("No materials found");
+                    for (const auto* asset : materials) {
+                        ImGui::PushID(asset->path.c_str());
+                        const bool clicked = ImGui::Selectable(asset->name.c_str(),
+                            m_preview.open && m_preview.mesh.materialAssetPath == asset->path);
+                        HandleMaterialAsset(*asset, clicked);
+                        ImGui::PopID();
+                    }
+                    ImGui::TreePop();
                 }
-                if (CanEditScene() && ImGui::BeginDragDropTarget()) {
-                    AcceptScriptDrop(*world, id);
-                    ImGui::EndDragDropTarget();
-                }
-                if (child) ImGui::Unindent();
-                ImGui::PopID();
-                ImGui::TableNextColumn();
-                ImGui::TextDisabled("%s", type);
             }
-            ImGui::EndTable();
+
+            for (const auto* folder : {&gameplay, &cameras, &meshes, &primitives, &other}) {
+                const auto& entities = folder->entities;
+                if (entities.empty() || !OpenOutlinerFolder(folder->name, entities.size(), true)) continue;
+                ImGuiListClipper clipper;
+                clipper.Begin(static_cast<int>(entities.size()), ImGui::GetTextLineHeightWithSpacing());
+                while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                    const Entity id = entities[static_cast<size_t>(row)];
+                    const auto* tag = world->GetComponent<Tag>(id);
+                    const auto* hierarchy = world->GetComponent<Hierarchy>(id);
+                    const auto name = tag ? tag->name : "Entity " + std::to_string(id);
+                    ImGui::PushID(static_cast<int>(id));
+                    const bool child = hierarchy && hierarchy->HasParent();
+                    if (child) ImGui::Indent();
+                    if (ImGui::Selectable(name.c_str(), m_hasSelectedEntity && id == m_selectedEntity)) {
+                        m_selectedEntity = id;
+                        m_hasSelectedEntity = true;
+                    }
+                    if (CanEditScene() && ImGui::BeginDragDropTarget()) {
+                        AcceptObjectDrop(*world, id);
+                        ImGui::EndDragDropTarget();
+                    }
+                    if (child) ImGui::Unindent();
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
         }
+        ImGui::EndChild();
     }
     ImGui::End();
 }
 
-void EditorGUI::CreateScriptAssets() {
-    if (!m_scripts || !ImGui::CollapsingHeader("Scripts", ImGuiTreeNodeFlags_DefaultOpen)) return;
-    const auto& assets = m_scripts->Assets();
-    if (assets.empty()) {
-        ImGui::TextDisabled("No behavior classes loaded");
+void EditorGUI::CreateScriptAssets(const ImGuiTextFilter& filter) {
+    if (!m_scripts) return;
+    std::vector<const ScriptBehavior*> assets;
+    for (const auto& asset : m_scripts->Assets()) {
+        if (!filter.IsActive() || filter.PassFilter((asset.file + " / " + asset.className).c_str())) assets.push_back(&asset);
+    }
+    if (assets.empty() && filter.IsActive()) return;
+    if (!OpenOutlinerFolder("Scripts", assets.size(), true)) return;
+
+    if (assets.empty()) ImGui::TextDisabled("No behavior classes loaded");
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(assets.size()), ImGui::GetTextLineHeightWithSpacing());
+    while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+        const auto& asset = *assets[static_cast<size_t>(row)];
+        const std::string label = asset.file + " / " + asset.className;
+        ImGui::PushID(asset.file.c_str());
+        ImGui::Selectable(label.c_str());
+        DragScript(asset);
+        HandleScriptOpen(asset.file);
+        ImGui::PopID();
+    }
+    ImGui::TreePop();
+}
+
+void EditorGUI::HandleMaterialAsset(const AssetInfo& asset, bool clicked) {
+    if (!m_labInteractive) return;
+    // Wait for the second click to finish so a quick second drag still starts normally.
+    if (DoubleClick(clicked)) OpenMaterialPreview(asset.path);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s\nDouble-click to preview. Drag onto a mesh or another material.", asset.path.c_str());
+    }
+    if (!DragAsset(asset, MaterialAssetPayload) && ImGui::BeginDragDropTarget()) {
+        if (auto path = DroppedAsset(MaterialAssetPayload)) {
+            OpenMaterialPreview(asset.path);
+            m_preview.mesh.layers.push_back({std::move(*path)});
+        } else if (auto texture = DroppedAsset(TextureAssetPayload)) {
+            OpenMaterialPreview(asset.path);
+            SetBaseTexture(m_preview.mesh, std::move(*texture));
+        }
+        ImGui::EndDragDropTarget();
+    }
+}
+
+void EditorGUI::AcceptObjectDrop(World& world, Entity entity) {
+    const auto* payload = ImGui::GetDragDropPayload();
+    if (!payload || !world.IsEntityValid(entity)) return;
+    if (payload->IsDataType(ScriptAssetPayload)) {
+        AcceptScriptDrop(world, entity);
         return;
     }
-    const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
-    const float height = std::min(rowHeight * assets.size(), std::max(rowHeight, ImGui::GetContentRegionAvail().y * 0.4f));
-    if (ImGui::BeginChild("##ScriptAssets", ImVec2(0, height))) {
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(assets.size()), rowHeight);
-        while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-            const auto& asset = assets[static_cast<size_t>(row)];
-            const std::string label = asset.file + " / " + asset.className;
-            ImGui::PushID(asset.file.c_str());
-            ImGui::Selectable(label.c_str());
-            DragScript(asset);
-            HandleScriptOpen(asset.file);
-            ImGui::PopID();
-        }
+
+    auto* mesh = world.GetComponent<MeshRenderer>(entity);
+    if (!mesh) return;
+    const bool texture = payload->IsDataType(TextureAssetPayload);
+    auto path = DroppedAsset(texture ? TextureAssetPayload : MaterialAssetPayload);
+    if (!path) return;
+    m_selectedEntity = entity;
+    m_hasSelectedEntity = true;
+    RecordComponentEdit(*mesh);
+    if (texture) {
+        if (ImGui::GetIO().KeyShift) AddTextureLayer(*mesh, std::move(*path));
+        else SetBaseTexture(*mesh, std::move(*path));
+    } else if (mesh->materialAssetPath.empty()) {
+        mesh->materialAssetPath = std::move(*path);
+        mesh->instance.reset();
+    } else {
+        mesh->layers.push_back({std::move(*path)});
     }
-    ImGui::EndChild();
+}
+
+void EditorGUI::PumpMeshDrops(World& world) {
+    for (auto it = m_meshDrops.begin(); it != m_meshDrops.end();) {
+        const auto& resource = it->resource;
+        if (resource->state == ResourceState::Failed || resource->state == ResourceState::Cancelled) {
+            LOG_ERROR("Cannot place " + resource->path + ": " + resource->error);
+        } else if (resource->state == ResourceState::Ready && resource->bounds) {
+            const auto& bounds = *resource->bounds;
+            SceneEntityData data;
+            data.tag = std::filesystem::u8path(resource->path).stem().u8string();
+            data.transform.emplace().position = {
+                it->position.x - (bounds.minimum[0] + bounds.maximum[0]) * 0.5f,
+                it->position.y - bounds.minimum[1],
+                it->position.z - (bounds.minimum[2] + bounds.maximum[2]) * 0.5f
+            };
+            data.mesh.emplace().mesh = resource->path;
+            const Entity entity = CreateSceneEntity(world, data);
+            auto* mesh = world.GetComponent<MeshRenderer>(entity);
+            mesh->meshResource = resource;
+            mesh->requestedMeshPath = resource->path;
+            RecordEntityEdit(world, entity, false);
+            m_selectedEntity = entity;
+            m_hasSelectedEntity = true;
+        } else {
+            ++it;
+            continue;
+        }
+        it = m_meshDrops.erase(it);
+    }
 }
 
 void EditorGUI::DragScript(const ScriptBehavior& asset) {
@@ -770,6 +950,315 @@ void EditorGUI::CreateScriptInspector(World& world) {
     }
 }
 
+void EditorGUI::EditMaterialParameters(MeshRenderer& mesh, const std::string& path,
+    std::optional<MaterialOverrides>& instance, bool preview, bool layer) {
+    if (!m_renderSystem) return;
+    const bool textureLayer = layer && path.empty();
+    if (!preview && !textureLayer && ImGui::Button(instance ? "Remove instance" : "Create instance")) {
+        RecordComponentEdit(mesh);
+        if (instance) instance.reset();
+        else instance.emplace();
+    }
+
+    auto edit = [&]() -> MaterialOverrides& {
+        if (!preview) RecordInspectorEdit(mesh);
+        if (!instance) instance.emplace();
+        return *instance;
+    };
+    auto values = layer ? m_renderSystem->EditableMaterial(path, instance) : m_renderSystem->EditableMaterial(mesh);
+    const bool surface = m_renderer->HasSurfaceInputs(values.pipeline);
+    if (surface) {
+        int mode = static_cast<int>(values.pipeline.blendMode);
+        if (ImGui::Combo("Blend Mode", &mode, BlendModeNames, IM_ARRAYSIZE(BlendModeNames))) {
+            values.pipeline.blendMode = static_cast<BlendMode>(mode);
+            edit().blendMode = values.pipeline.blendMode;
+        }
+    }
+
+    const float valueWidth = ImGui::GetContentRegionAvail().x * 0.44f;
+    const auto beginRow = [&](const char* label) {
+        ImGui::PushID(label);
+        ImGui::BeginGroup();
+        ImGui::TextUnformatted(label);
+        ImGui::SetNextItemWidth(valueWidth);
+    };
+    const auto textureSlot = [&](const std::string& current, bool allowNone = true) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        auto chosen = ChooseAsset("##Texture", AssetType::Texture, current, "+ Texture", allowNone);
+        ImGui::EndGroup();
+        if ((preview || CanEditScene()) && ImGui::BeginDragDropTarget()) {
+            if (auto texture = DroppedAsset(TextureAssetPayload)) chosen = std::move(texture);
+            ImGui::EndDragDropTarget();
+        }
+        ImGui::PopID();
+        return chosen;
+    };
+
+    beginRow("Base Color");
+    const bool colorChanged = surface
+        ? ImGui::ColorEdit3("##Value", values.tint.data(), ImGuiColorEditFlags_NoLabel)
+        : ImGui::ColorEdit4("##Value", values.tint.data(), ImGuiColorEditFlags_NoLabel);
+    if (colorChanged) edit().tint = values.tint;
+    if (auto texture = textureSlot(values.albedo, !textureLayer)) {
+        if (layer) edit().albedo = std::move(*texture);
+        else {
+            if (!preview) RecordComponentEdit(mesh);
+            SetBaseTexture(mesh, std::move(*texture));
+        }
+    }
+
+    if (surface) {
+        const auto map = [&](SurfaceMap slot) {
+            const size_t index = static_cast<size_t>(slot);
+            if (auto texture = textureSlot(values.maps[index])) {
+                auto& overrides = edit();
+                if (slot == SurfaceMap::Opacity && !texture->empty() && values.pipeline.blendMode == BlendMode::Opaque)
+                    overrides.blendMode = BlendMode::Translucent;
+                overrides.maps[index] = std::move(*texture);
+            }
+        };
+        const auto factor = [&](const char* name, float& value, float maximum = 1.0f) {
+            beginRow(name);
+            return ImGui::SliderFloat("##Value", &value, 0, maximum, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        };
+
+        if (factor("Metallic", values.metallic)) edit().metallic = values.metallic;
+        map(SurfaceMap::Metallic);
+        if (factor("Roughness", values.roughness)) edit().roughness = values.roughness;
+        map(SurfaceMap::Roughness);
+        if (factor("Normal", values.normalStrength, 2)) edit().normalStrength = values.normalStrength;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Normal strength. The map is sampled in linear space (sRGB off).");
+        map(SurfaceMap::Normal);
+        beginRow("Emissive Color");
+        if (ImGui::ColorEdit3("##Value", values.emissiveColor.data(),
+            ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR)) {
+            for (float& channel : values.emissiveColor) channel = std::clamp(channel, 0.0f, 65504.0f);
+            edit().emissiveColor = values.emissiveColor;
+        }
+        map(SurfaceMap::Emissive);
+        if (factor("Ambient Occlusion", values.ambientOcclusion)) edit().ambientOcclusion = values.ambientOcclusion;
+        map(SurfaceMap::AmbientOcclusion);
+
+        beginRow("Opacity");
+        float alpha = values.opacity * values.tint[3];
+        ImGui::BeginDisabled(!layer && values.pipeline.blendMode == BlendMode::Opaque);
+        if (ImGui::SliderFloat("##Value", &alpha, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+            auto& overrides = edit();
+            overrides.opacity = alpha;
+            values.tint[3] = 1;
+            overrides.tint = values.tint;
+        }
+        ImGui::EndDisabled();
+        map(SurfaceMap::Opacity);
+        if (values.pipeline.blendMode == BlendMode::Masked &&
+            ImGui::SliderFloat("Mask cutoff", &values.opacityCutoff, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+            edit().opacityCutoff = values.opacityCutoff;
+    }
+
+    if (ImGui::SliderFloat("Lighting", &values.lighting, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+        edit().lighting = values.lighting;
+    }
+    if (ImGui::DragFloat("UV scale", &values.uvScale, 0.05f, 0.01f, 128, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+        edit().uvScale = values.uvScale;
+    }
+    ImGui::PushID("ShaderScalar");
+    for (const auto& param : m_renderer->Parameters(values.pipeline)) {
+        float& value = values.scalars.at(param.name);
+        if (ImGui::DragFloat(param.name.c_str(), &value, 0.01f) && std::isfinite(value))
+            edit().scalars[param.name] = value;
+    }
+    ImGui::PopID();
+    if (instance && ImGui::Button("Inherit all")) {
+        if (!preview) RecordComponentEdit(mesh);
+        if (textureLayer) {
+            auto texture = std::move(instance->albedo);
+            instance.emplace().albedo = std::move(texture);
+        } else if (preview) instance.reset();
+        else *instance = {};
+    }
+
+    const auto& error = m_renderSystem->MaterialError(path, &values);
+    if (!error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.4f, 1));
+        ImGui::TextWrapped("%s", error.c_str());
+        ImGui::PopStyleColor();
+    }
+}
+
+void EditorGUI::EditMaterialLayers(MeshRenderer& mesh, bool preview) {
+    ImGui::SeparatorText("Layers");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (auto path = ChooseAsset("##AddLayer", AssetType::Material, {}, "+ Add layer")) {
+        if (!preview) RecordComponentEdit(mesh);
+        mesh.layers.push_back({std::move(*path)});
+    }
+    if ((preview || CanEditScene()) && ImGui::BeginDragDropTarget()) {
+        if (auto texture = DroppedAsset(TextureAssetPayload)) {
+            if (!preview) RecordComponentEdit(mesh);
+            AddTextureLayer(mesh, std::move(*texture));
+        }
+        ImGui::EndDragDropTarget();
+    }
+    for (size_t i = 0; i < mesh.layers.size(); ++i) {
+        auto& layer = mesh.layers[i];
+        ImGui::PushID(static_cast<int>(i));
+        const auto& path = layer.materialAssetPath.empty() && layer.instance && layer.instance->albedo
+            ? *layer.instance->albedo : layer.materialAssetPath;
+        const auto label = std::to_string(i + 1) + "  " + (path.empty() ? "Built-in" : std::filesystem::u8path(path).filename().u8string());
+        if (ImGui::CollapsingHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (auto choice = ChooseAsset("Material", AssetType::Material, layer.materialAssetPath, "Built-in", false)) {
+                if (!preview) RecordComponentEdit(mesh);
+                layer.materialAssetPath = std::move(*choice);
+                layer.instance.reset();
+            }
+            float opacity = layer.opacity;
+            if (ImGui::SliderFloat("Opacity", &opacity, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                if (!preview) RecordInspectorEdit(mesh);
+                layer.opacity = opacity;
+            }
+            ImGui::BeginDisabled(i == 0);
+            const bool up = ImGui::ArrowButton("##Up", ImGuiDir_Up);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(i + 1 == mesh.layers.size());
+            const bool down = ImGui::ArrowButton("##Down", ImGuiDir_Down);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            const bool remove = ImGui::Button("Remove");
+            if (up || down || remove) {
+                if (!preview) RecordComponentEdit(mesh);
+                if (remove) mesh.layers.erase(mesh.layers.begin() + i);
+                else std::swap(layer, mesh.layers[up ? i - 1 : i + 1]);
+                ImGui::PopID();
+                break;
+            }
+            if (ImGui::TreeNode("Parameters")) {
+                EditMaterialParameters(mesh, layer.materialAssetPath, layer.instance, preview, true);
+                ImGui::TreePop();
+            }
+        }
+        ImGui::PopID();
+    }
+}
+
+void EditorGUI::OpenMaterialPreview(const std::string& path, const MeshRenderer* source) {
+    if (!m_renderSystem || !m_preview.gpu.ptr || (path.empty() && !source)) return;
+    if (!m_preview.open || m_preview.mesh.materialAssetPath != path || source) {
+        m_preview.mesh = {};
+        m_preview.mesh.materialAssetPath = path;
+        if (source) {
+            m_preview.mesh.color = source->color;
+            m_preview.mesh.textureAssetPath = source->textureAssetPath;
+            m_preview.mesh.instance = source->instance;
+            m_preview.mesh.layers = source->layers;
+        }
+    }
+    m_preview.open = true;
+    m_preview.focus = true;
+}
+
+bool EditorGUI::CreateMaterialPreview(World& world) {
+    m_preview.visible = false;
+    if (!m_preview.open) return false;
+    auto& mesh = m_preview.mesh;
+    const auto* main = ImGui::GetMainViewport();
+    ImGuiWindowClass windowClass;
+    windowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+    windowClass.ParentViewportId = main->ID;
+    ImGui::SetNextWindowClass(&windowClass);
+    ImGui::SetNextWindowPos(main->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(900, 660), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(560, 340), ImVec2(FLT_MAX, FLT_MAX));
+    if (m_preview.focus) ImGui::SetNextWindowFocus();
+    m_preview.focus = false;
+
+    const auto name = mesh.materialAssetPath.empty() ? "Built-in" : std::filesystem::u8path(mesh.materialAssetPath).filename().u8string();
+    const auto title = "Material - " + name + "###MaterialPreview";
+    const bool visible = ImGui::Begin(title.c_str(), &m_preview.open, ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse);
+    const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    m_preview.visible = visible && m_preview.open;
+    if (m_preview.visible) {
+        const auto size = ImGui::GetContentRegionAvail();
+        const float panelWidth = std::clamp(size.x * 0.42f, 270.0f, 390.0f);
+        const float previewWidth = size.x - panelWidth - ImGui::GetStyle().ItemSpacing.x;
+        if (ImGui::BeginChild("##MaterialView", ImVec2(previewWidth, 0), ImGuiChildFlags_None,
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            const auto space = ImGui::GetContentRegionAvail();
+            const float height = space.y - ImGui::GetFrameHeightWithSpacing();
+            const float side = std::max(1.0f, std::min(space.x, height));
+            const auto origin = ImGui::GetCursorScreenPos();
+            ImGui::SetCursorScreenPos(ImVec2(origin.x + (space.x - side) * 0.5f, origin.y + (height - side) * 0.5f));
+            ImGui::InvisibleButton("##Sphere", ImVec2(side, side));
+            ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(m_preview.gpu.ptr),
+                ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+            const auto& io = ImGui::GetIO();
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                m_preview.yaw += io.MouseDelta.x * 0.01f;
+                m_preview.pitch = std::clamp(m_preview.pitch + io.MouseDelta.y * 0.01f, -1.5f, 1.5f);
+            }
+            if (ImGui::IsItemHovered() && io.MouseWheel != 0) {
+                m_preview.distance = std::clamp(m_preview.distance * std::pow(0.9f, io.MouseWheel), 2.5f, 7.5f);
+            }
+            if (ImGui::BeginDragDropTarget()) {
+                if (auto path = DroppedAsset(MaterialAssetPayload)) mesh.layers.push_back({std::move(*path)});
+                else if (auto texture = DroppedAsset(TextureAssetPayload)) {
+                    if (io.KeyShift) AddTextureLayer(mesh, std::move(*texture));
+                    else SetBaseTexture(mesh, std::move(*texture));
+                }
+                ImGui::EndDragDropTarget();
+            }
+            ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + height));
+            if (ImGui::Button("Reset view")) {
+                m_preview.yaw = 0.3f;
+                m_preview.pitch = -0.15f;
+                m_preview.distance = 3.9f;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("Drag to rotate   Wheel to zoom");
+        }
+        ImGui::EndChild();
+        ImGui::SameLine();
+        if (ImGui::BeginChild("##MaterialControls", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar)) {
+            auto* target = m_hasSelectedEntity && world.IsEntityValid(m_selectedEntity)
+                ? world.GetComponent<MeshRenderer>(m_selectedEntity) : nullptr;
+            const auto* tag = target ? world.GetComponent<Tag>(m_selectedEntity) : nullptr;
+            if (target) ImGui::TextColored(Amber, "%s", tag ? tag->name.c_str() : "Selected object");
+            else ImGui::TextDisabled("Select a mesh in the Outliner");
+            ImGui::BeginDisabled(!target || !CanEditScene());
+            if (ImGui::Button("Apply to selected")) {
+                RecordComponentEdit(*target);
+                target->materialAssetPath = mesh.materialAssetPath;
+                if (mesh.materialAssetPath.empty()) target->textureAssetPath = mesh.textureAssetPath;
+                target->instance = mesh.instance;
+                target->layers = mesh.layers;
+            }
+            if (!mesh.materialAssetPath.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button(mesh.layers.empty() ? "Add as layer" : "Append stack")) {
+                    RecordComponentEdit(*target);
+                    target->layers.push_back({mesh.materialAssetPath, 0.5f, mesh.instance});
+                    target->layers.insert(target->layers.end(), mesh.layers.begin(), mesh.layers.end());
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::Separator();
+            if (ImGui::BeginChild("##MaterialProperties", ImVec2(0, 0))) {
+                ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.62f);
+                if (ImGui::CollapsingHeader(name.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                    EditMaterialParameters(mesh, mesh.materialAssetPath, mesh.instance, true);
+                }
+                EditMaterialLayers(mesh, true);
+                ImGui::PopItemWidth();
+            }
+            ImGui::EndChild();
+        }
+        ImGui::EndChild();
+    }
+    ImGui::End();
+    return focused;
+}
+
 void EditorGUI::CreateInspector(World* world) {
     if (ImGui::Begin("Details", &m_showInspector)) {
         if (m_hasSelectedEntity && world->IsEntityValid(m_selectedEntity)) {
@@ -856,111 +1345,25 @@ void EditorGUI::CreateInspector(World* world) {
                         meshRenderer->primitiveType = static_cast<PrimitiveType>(currentType);
                     }
 
-                    auto drawAssetCombo = [this, meshRenderer](const char* label, AssetType type, std::string& selectedPath) {
-                        auto assets = ResourceCatalog::GetInstance().GetAssetsByType(type);
-                        std::string currentName = selectedPath.empty() ? "None" : std::filesystem::u8path(selectedPath).filename().u8string();
-                        for (const AssetInfo* asset : assets) {
-                            if (asset && asset->path == selectedPath) {
-                                currentName = asset->name;
-                                break;
-                            }
-                        }
-
-                        if (ImGui::BeginCombo(label, currentName.c_str())) {
-                            bool noneSelected = selectedPath.empty();
-                            if (ImGui::Selectable("None", noneSelected) && !noneSelected) {
-                                RecordComponentEdit(*meshRenderer);
-                                selectedPath.clear();
-                            }
-                            if (noneSelected) {
-                                ImGui::SetItemDefaultFocus();
-                            }
-
-                            for (const AssetInfo* asset : assets) {
-                                if (!asset) {
-                                    continue;
-                                }
-                                bool selected = (selectedPath == asset->path);
-                                ImGui::PushID(asset->path.c_str());
-                                if (ImGui::Selectable(asset->name.c_str(), selected) && !selected) {
-                                    RecordComponentEdit(*meshRenderer);
-                                    selectedPath = asset->path;
-                                }
-                                if (ImGui::IsItemHovered()) {
-                                    ImGui::SetTooltip("%s", asset->path.c_str());
-                                }
-                                if (selected) {
-                                    ImGui::SetItemDefaultFocus();
-                                }
-                                ImGui::PopID();
-                            }
-                            ImGui::EndCombo();
-                        }
-                    };
-
-                    drawAssetCombo("Mesh", AssetType::Mesh, meshRenderer->meshAssetPath);
-                    ImGui::BeginDisabled(!CanEditScene());
-                    const auto previousMaterial = meshRenderer->materialAssetPath;
-                    drawAssetCombo("Material", AssetType::Material, meshRenderer->materialAssetPath);
-                    if (previousMaterial != meshRenderer->materialAssetPath) meshRenderer->instance.reset();
-                    ImGui::EndDisabled();
-                    if (meshRenderer->materialAssetPath.empty()) {
-                        drawAssetCombo("Texture", AssetType::Texture, meshRenderer->textureAssetPath);
-                        ImGui::TextDisabled("Built-in shader");
-                    } else if (m_renderSystem) {
-                        ImGui::BeginDisabled(!CanEditScene());
-                        if (!meshRenderer->instance) {
-                            if (ImGui::Button("Create instance")) {
-                                RecordComponentEdit(*meshRenderer);
-                                meshRenderer->instance.emplace();
-                            }
-                        } else {
-                            if (ImGui::Button("Remove instance")) {
-                                RecordComponentEdit(*meshRenderer);
-                                meshRenderer->instance.reset();
-                            }
-                            if (meshRenderer->instance) {
-                                auto& overrides = *meshRenderer->instance;
-                                auto values = m_renderSystem->EditableMaterial(*meshRenderer);
-                                ImGui::TextDisabled("Local overrides");
-                                if (ImGui::ColorEdit4("Tint", values.tint.data())) {
-                                    RecordInspectorEdit(*meshRenderer);
-                                    overrides.tint = values.tint;
-                                }
-                                if (ImGui::SliderFloat("Lighting", &values.lighting, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                                    RecordInspectorEdit(*meshRenderer);
-                                    overrides.lighting = values.lighting;
-                                }
-                                if (ImGui::DragFloat("UV scale", &values.uvScale, 0.05f, 0.01f, 128, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                                    RecordInspectorEdit(*meshRenderer);
-                                    overrides.uvScale = values.uvScale;
-                                }
-                                for (const auto& param : m_renderer->Parameters(values.pipeline)) {
-                                    float& value = values.scalars.at(param.name);
-                                    ImGui::PushID("ShaderScalar");
-                                    if (ImGui::DragFloat(param.name.c_str(), &value, 0.01f) && std::isfinite(value)) {
-                                        RecordInspectorEdit(*meshRenderer);
-                                        overrides.scalars[param.name] = value;
-                                    }
-                                    ImGui::PopID();
-                                }
-                                const auto albedo = values.albedo;
-                                drawAssetCombo("Albedo", AssetType::Texture, values.albedo);
-                                if (albedo != values.albedo) overrides.albedo = values.albedo;
-                                if (ImGui::Button("Inherit all")) {
-                                    RecordComponentEdit(*meshRenderer);
-                                    overrides = {};
-                                }
-                            }
-                        }
-                        ImGui::EndDisabled();
-                        const auto& error = m_renderSystem->MaterialError(meshRenderer->materialAssetPath);
-                        if (!error.empty()) {
-                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.4f, 1));
-                            ImGui::TextWrapped("%s: %s", meshRenderer->materialAssetPath.c_str(), error.c_str());
-                            ImGui::PopStyleColor();
-                        }
+                    if (auto path = ChooseAsset("Mesh", AssetType::Mesh, meshRenderer->meshAssetPath)) {
+                        RecordComponentEdit(*meshRenderer);
+                        meshRenderer->meshAssetPath = std::move(*path);
                     }
+                    ImGui::BeginDisabled(!CanEditScene());
+                    if (auto path = ChooseAsset("Material", AssetType::Material, meshRenderer->materialAssetPath)) {
+                        RecordComponentEdit(*meshRenderer);
+                        meshRenderer->materialAssetPath = std::move(*path);
+                        meshRenderer->instance.reset();
+                    }
+                    if (CanEditScene() && ImGui::BeginDragDropTarget()) {
+                        AcceptObjectDrop(*world, m_selectedEntity);
+                        ImGui::EndDragDropTarget();
+                    }
+                    if (ImGui::Button("Preview")) OpenMaterialPreview(meshRenderer->materialAssetPath, meshRenderer);
+                    ImGui::SameLine();
+                    EditMaterialParameters(*meshRenderer, meshRenderer->materialAssetPath, meshRenderer->instance, false);
+                    EditMaterialLayers(*meshRenderer, false);
+                    ImGui::EndDisabled();
                     if (meshRenderer->meshResource) {
                         ImGui::Text("Mesh status: %s", ResourceStateName(meshRenderer->meshResource->state));
                         if (!meshRenderer->meshResource->error.empty()) ImGui::TextWrapped("%s", meshRenderer->meshResource->error.c_str());
@@ -1081,7 +1484,7 @@ void EditorGUI::CreateViewport(World* world) {
                         !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     m_viewportFocused = m_viewportHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
 
-    ImDrawList* drawList = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+    ImDrawList* drawList = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
     drawList->PushClipRect(viewportPos, viewportEnd, true);
     const ImU32 borderColor = m_viewportFocused ? IM_COL32(226, 154, 66, 255) : IM_COL32(48, 62, 77, 255);
     drawList->AddRect(viewportPos, viewportEnd, borderColor, 0.0f, 0, 1.0f);
@@ -1106,24 +1509,32 @@ void EditorGUI::CreateViewport(World* world) {
     drawList->PopClipRect();
 
     if (m_isPlayMode || !world) return;
-    const auto pick = [&] {
-        return m_renderSystem->Pick(*world, (mousePos.x - viewportPos.x) / viewportSize.x,
-            (mousePos.y - viewportPos.y) / viewportSize.y);
-    };
+    const float u = (mousePos.x - viewportPos.x) / viewportSize.x;
+    const float v = (mousePos.y - viewportPos.y) / viewportSize.y;
     const auto* payload = ImGui::GetDragDropPayload();
-    if (payload && payload->IsDataType(ScriptAssetPayload) && m_viewportHovered && m_renderSystem && CanEditScene()) {
-        if (const auto hit = pick(); hit && *hit != NULL_ENTITY) {
+    if (payload && m_viewportHovered && m_renderSystem && CanEditScene()) {
+        const bool placingMesh = m_resources && payload->IsDataType(MeshAssetPayload);
+        const auto hit = m_renderSystem->TraceViewport(*world, u, v);
+        if (hit && (placingMesh || hit->entity != NULL_ENTITY)) {
             const ImRect target(viewportPos, viewportEnd);
             if (ImGui::BeginDragDropTargetViewport(ImGui::GetMainViewport(), &target)) {
-                AcceptScriptDrop(*world, *hit);
+                if (placingMesh) {
+                    if (auto path = DroppedAsset(MeshAssetPayload)) {
+                        auto resource = m_resources->Request(*path, ResourceKind::Mesh, JobPriority::High);
+                        if (resource) {
+                            m_meshDrops.push_back({std::move(resource), hit->position});
+                            PumpMeshDrops(*world);
+                        }
+                    }
+                } else AcceptObjectDrop(*world, hit->entity);
                 ImGui::EndDragDropTarget();
             }
         }
     }
-    const bool gizmoOwnsMouse = m_hasSelectedEntity && DrawGizmo(world, m_selectedEntity);
+    const bool gizmoOwnsMouse = !payload && m_hasSelectedEntity && DrawGizmo(world, m_selectedEntity);
     if (m_viewportFocused && !gizmoOwnsMouse && m_renderSystem && !ImGui::IsAnyItemActive() &&
         !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-        if (const auto hit = pick()) {
+        if (const auto hit = m_renderSystem->Pick(*world, u, v)) {
             m_selectedEntity = *hit;
             m_hasSelectedEntity = *hit != NULL_ENTITY;
         }
@@ -1207,7 +1618,7 @@ void EditorGUI::CreateAssetBrowser(World* world) {
         // Bundle assets lead the shelf; keep all project assets accessible through the same filter.
         const auto bundled = [](const AssetInfo* asset) { return asset->path.find("ScriptAssets") != std::string::npos; };
         std::stable_partition(assets.begin(), assets.end(), bundled);
-        const bool showFolder = m_scripts && filter.PassFilter("Scripts");
+        const bool showFolder = kind == AssetType::Other && m_scripts && filter.PassFilter("Scripts");
         const size_t itemCount = assets.size() + showFolder;
         const int columns = std::clamp(static_cast<int>(ImGui::GetContentRegionAvail().x / 142.0f), 1, 12);
         if (itemCount == 0) ImGui::TextDisabled("%s", catalog.IsRefreshing() ? "Indexing project assets..." : "No matching assets");
@@ -1220,37 +1631,38 @@ void EditorGUI::CreateAssetBrowser(World* world) {
                     const size_t index = static_cast<size_t>(row * columns + col);
                     if (index >= itemCount) break;
                     ImGui::TableNextColumn();
-                    ImGui::PushID(static_cast<int>(index));
                     if (showFolder && index == 0) {
+                        ImGui::PushID("ScriptsFolder");
                         if (DrawAssetCard("FOLDER", "Scripts", IM_COL32(248, 179, 89, 255))) scriptsFolderOpen = true;
                         ImGui::PopID();
                         continue;
                     }
                     const auto& asset = *assets[index - showFolder];
+                    ImGui::PushID(asset.path.c_str());
                     const auto tint = asset.type == AssetType::Mesh ? IM_COL32(248, 179, 89, 255) : IM_COL32(125, 210, 204, 255);
                     const auto* type = asset.type == AssetType::Mesh ? "MESH" : asset.type == AssetType::Texture ? "TEXTURE" :
                         asset.type == AssetType::Shader ? "SHADER" : "MATERIAL";
                     const bool clicked = DrawAssetCard(type, asset.name.c_str(), tint, selection == asset.path);
-                    const bool hovered = ImGui::IsItemHovered();
-                    if (clicked || (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))) selection = asset.path;
-                    if (hovered) {
-                        auto* selectedMesh = m_hasSelectedEntity && CanEditScene() &&
-                            (asset.type == AssetType::Mesh || asset.type == AssetType::Texture || asset.type == AssetType::Material)
-                            ? world->GetComponent<MeshRenderer>(m_selectedEntity) : nullptr;
-                        ImGui::BeginTooltip();
-                        ImGui::TextUnformatted(asset.path.c_str());
-                        if (selectedMesh) ImGui::TextDisabled("Double-click to assign to the selected object");
-                        ImGui::EndTooltip();
-                        if (selectedMesh && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                            auto& path = asset.type == AssetType::Mesh ? selectedMesh->meshAssetPath :
-                                asset.type == AssetType::Material ? selectedMesh->materialAssetPath : selectedMesh->textureAssetPath;
-                            if (path != asset.path || (asset.type == AssetType::Texture && !selectedMesh->materialAssetPath.empty())) {
-                                RecordComponentEdit(*selectedMesh);
-                                if (asset.type == AssetType::Texture) selectedMesh->materialAssetPath.clear();
-                                if (asset.type != AssetType::Mesh) selectedMesh->instance.reset();
-                                path = asset.path;
+                    if (clicked) selection = asset.path;
+                    if (asset.type == AssetType::Material) {
+                        HandleMaterialAsset(asset, clicked);
+                    } else if (asset.type == AssetType::Texture || asset.type == AssetType::Mesh) {
+                        const bool texture = asset.type == AssetType::Texture;
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("%s\n%s", asset.path.c_str(), texture
+                                ? "Drag onto an object or texture slot. Shift + drag adds a layer."
+                                : "Drag into the viewport to place a new object.");
+                        }
+                        if (DoubleClick(clicked) && m_hasSelectedEntity && CanEditScene()) {
+                            if (auto* mesh = world->GetComponent<MeshRenderer>(m_selectedEntity)) {
+                                RecordComponentEdit(*mesh);
+                                if (texture) SetBaseTexture(*mesh, asset.path);
+                                else mesh->meshAssetPath = asset.path;
                             }
                         }
+                        if (m_labInteractive) DragAsset(asset, texture ? TextureAssetPayload : MeshAssetPayload);
+                    } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("%s", asset.path.c_str());
                     }
                     ImGui::PopID();
                 }
@@ -1372,7 +1784,11 @@ void EditorGUI::CreateToolbar(World* world) {
         ImGui::SameLine(0, 14);
         ImGui::TextDisabled("|");
         ImGui::SameLine(0, 14);
-        const bool loading = !m_sceneLoad.IsComplete() || bool(m_buildWorld);
+        const bool loading = !m_sceneLoad.IsComplete() || bool(m_buildWorld) || !m_meshDrops.empty();
+        if (!m_meshDrops.empty()) {
+            ImGui::TextDisabled("Loading mesh...");
+            ImGui::SameLine();
+        }
         ImGui::BeginDisabled(!m_isPlayMode && (loading || (m_scripts && m_scripts->IsReloading())));
         ImGui::PushStyleColor(ImGuiCol_Button, m_isPlayMode ? ImVec4(0.55f, 0.23f, 0.20f, 1) : ImVec4(0.63f, 0.37f, 0.12f, 1));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, m_isPlayMode ? ImVec4(0.71f, 0.29f, 0.23f, 1) : ImVec4(0.77f, 0.46f, 0.16f, 1));
@@ -1467,6 +1883,7 @@ void EditorGUI::HandleEditShortcuts(World* world) {
 }
 
 void EditorGUI::ClearEditHistory() {
+    m_meshDrops.clear();
     m_editHistory.clear();
     m_editCursor = 0;
     m_editControl = 0;
@@ -1612,7 +2029,9 @@ bool EditorGUI::DrawGizmo(World* world, uint32_t entity) {
     XMStoreFloat4x4(&object, objectMatrix);
 
     ImGuizmo::SetOrthographic(false);
-    ImGuizmo::SetDrawlist(ImGui::GetForegroundDrawList(ImGui::GetMainViewport()));
+    auto* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
+    draw->PushClipRect(ImVec2(m_viewportX, m_viewportY), ImVec2(m_viewportX + m_viewportWidth, m_viewportY + m_viewportHeight), true);
+    ImGuizmo::SetDrawlist(draw);
     ImGuizmo::SetRect(m_viewportX, m_viewportY, m_viewportWidth, m_viewportHeight);
 
     ImGuizmo::OPERATION operation = ImGuizmo::TRANSLATE;
@@ -1655,6 +2074,7 @@ bool EditorGUI::DrawGizmo(World* world, uint32_t entity) {
             XMConvertToRadians(rotationDegrees[2]));
         transform->scale = XMFLOAT3(scale[0], scale[1], scale[2]);
     }
+    draw->PopClipRect();
     return ImGuizmo::IsOver() || ImGuizmo::IsUsing();
 }
 
@@ -1708,6 +2128,7 @@ static std::string EscapeJsonString(const std::string& value) {
     return quoted.substr(1, quoted.size() - 2);
 }
 
+
 void EditorGUI::SaveScene(World* world, const char* path) {
     if (!world || !path) {
         return;
@@ -1747,15 +2168,17 @@ void EditorGUI::SaveScene(World* world, const char* path) {
                  << ", \"shaderAssetPath\": \"" << EscapeJsonString(mesh->shaderAssetPath) << "\""
                  << ", \"color\": ";
             WriteVec4(file, mesh->color);
-            if (mesh->instance && !mesh->materialAssetPath.empty()) {
-                const auto& instance = *mesh->instance;
-                auto data = nlohmann::json::object();
-                if (instance.tint) data["tint"] = *instance.tint;
-                if (instance.albedo) data["albedo"] = *instance.albedo;
-                if (instance.lighting) data["lighting"] = *instance.lighting;
-                if (instance.uvScale) data["uvScale"] = *instance.uvScale;
-                if (!instance.scalars.empty()) data["parameters"] = instance.scalars;
-                file << ", \"instance\": " << data.dump();
+            if (mesh->instance) {
+                file << ", \"instance\": " << WriteMaterialOverrides(*mesh->instance).dump();
+            }
+            if (!mesh->layers.empty()) {
+                auto layers = nlohmann::json::array();
+                for (const auto& layer : mesh->layers) {
+                    nlohmann::json data = {{"materialAssetPath", layer.materialAssetPath}, {"opacity", layer.opacity}};
+                    if (layer.instance) data["instance"] = WriteMaterialOverrides(*layer.instance);
+                    layers.push_back(std::move(data));
+                }
+                file << ", \"layers\": " << layers.dump();
             }
             file << " }";
         }
@@ -1882,6 +2305,7 @@ void EditorGUI::LoadScene(World* world, const char* path) {
     if (!m_sceneLoad.IsComplete() || m_buildWorld) {
         LOG_WARNING("A scene is already loading"); return;
     }
+    m_meshDrops.clear();
     m_sceneLoad = JobGroup{};
     m_sceneMailbox = std::make_shared<SceneMailbox>();
     const auto mailbox = m_sceneMailbox;
@@ -1995,8 +2419,7 @@ void EditorGUI::CreateLabPanel() {
             m_renderSystem->RefreshMaterials();
             ResourceCatalog::GetInstance().Refresh();
         }
-        ImGui::TextWrapped("File > Open Materials Demo. Choose a .mat in Details or double-click it in Content Browser.");
-        ImGui::TextDisabled("Refresh after changing a material or shader.");
+        ImGui::TextWrapped("Double-click a material to preview it. Drag it onto a mesh or another material.");
     }
     if (m_labInteractive) ImGui::End();
     if (ImGui::Begin("Lab 1 - Job System")) {
