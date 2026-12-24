@@ -32,15 +32,65 @@
 // DirectX 12
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace {
 const ImVec4 Amber(0.98f, 0.68f, 0.30f, 1.0f);
 const ImVec4 Muted(0.55f, 0.63f, 0.70f, 1.0f);
+constexpr char ScriptAssetPayload[] = "AID_SCRIPT_ASSET";
+
+bool OpenInTextEditor(HWND owner, const std::filesystem::path& source) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(source, error)) return false;
+
+    const std::wstring arguments = L"\"" + source.wstring() + L"\"";
+    const auto launch = [&](const std::filesystem::path& executable) {
+        if (!executable.is_absolute() || !std::filesystem::is_regular_file(executable, error)) return false;
+        const auto opened = ShellExecuteW(owner, L"open", executable.c_str(), arguments.c_str(), nullptr, SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(opened) > 32;
+    };
+
+    std::wstring expandedPath(32768, L'\0');
+    const DWORD pathSize = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    std::wstring searchPath(pathSize, L'\0');
+    if (const auto length = GetEnvironmentVariableW(L"PATH", searchPath.data(), pathSize); length && length < pathSize) {
+        const auto found = SearchPathW(searchPath.c_str(), L"code.cmd", nullptr,
+            static_cast<DWORD>(expandedPath.size()), expandedPath.data(), nullptr);
+        if (found && found < expandedPath.size()) {
+            const std::filesystem::path command(expandedPath.c_str());
+            if (launch(command.parent_path().parent_path() / L"Code.exe")) return true;
+        }
+    }
+
+    for (const auto* editor : {L"%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
+             L"%ProgramFiles%\\Microsoft VS Code\\Code.exe", L"%SystemRoot%\\System32\\notepad.exe"}) {
+        const auto count = ExpandEnvironmentStringsW(editor, expandedPath.data(), static_cast<DWORD>(expandedPath.size()));
+        if (count && count <= expandedPath.size() && launch(expandedPath.c_str())) return true;
+    }
+    return false;
+}
+
+bool DrawAssetCard(const char* type, const char* name, ImU32 tint, bool selected = false) {
+    const auto position = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const bool clicked = ImGui::InvisibleButton("##Asset", ImVec2(width, 70));
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 end(position.x + width, position.y + 70);
+    draw->AddRectFilled(position, end,
+        ImGui::IsItemHovered() ? IM_COL32(35, 46, 60, 255) : IM_COL32(25, 34, 46, 255), 5.0f);
+    draw->AddRect(position, end, selected ? IM_COL32(226, 154, 66, 255) : IM_COL32(47, 60, 75, 255), 5.0f);
+    draw->PushClipRect(position, ImVec2(end.x - 5, end.y), true);
+    draw->AddText(ImVec2(position.x + 9, position.y + 9), tint, type);
+    draw->AddText(ImVec2(position.x + 9, position.y + 38), IM_COL32(224, 232, 240, 255), name);
+    draw->PopClipRect();
+    return clicked;
+}
 
 DirectX::XMMATRIX ParentMatrix(const World& world, Entity entity) {
     auto matrix = DirectX::XMMatrixIdentity();
@@ -496,6 +546,7 @@ void EditorGUI::CreateDockSpace() {
 
 void EditorGUI::CreateSceneHierarchy(World* world) {
     if (ImGui::Begin("Outliner", &m_showSceneHierarchy)) {
+        CreateScriptAssets();
         static ImGuiTextFilter filter;
         filter.Draw("##FindEntity", -FLT_MIN);
         if (!filter.IsActive() && ImGui::IsItemVisible() && !ImGui::IsItemActive()) {
@@ -523,7 +574,7 @@ void EditorGUI::CreateSceneHierarchy(World* world) {
                 const auto* hierarchy = world->GetComponent<Hierarchy>(id);
                 const auto name = tag ? tag->name : "Entity " + std::to_string(id);
                 const auto* mesh = world->GetComponent<MeshRenderer>(id);
-                const char* type = world->HasComponent<ScriptBehavior>(id) ? "Script" : world->HasComponent<Camera>(id) ? "Camera" :
+                const char* type = world->HasComponent<ScriptBehaviors>(id) ? "Script" : world->HasComponent<Camera>(id) ? "Camera" :
                     mesh ? (mesh->meshAssetPath.empty() ? "Primitive" : "Mesh") : "Entity";
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -534,6 +585,10 @@ void EditorGUI::CreateSceneHierarchy(World* world) {
                     m_selectedEntity = id;
                     m_hasSelectedEntity = true;
                 }
+                if (CanEditScene() && ImGui::BeginDragDropTarget()) {
+                    AcceptScriptDrop(*world, id);
+                    ImGui::EndDragDropTarget();
+                }
                 if (child) ImGui::Unindent();
                 ImGui::PopID();
                 ImGui::TableNextColumn();
@@ -543,6 +598,94 @@ void EditorGUI::CreateSceneHierarchy(World* world) {
         }
     }
     ImGui::End();
+}
+
+void EditorGUI::CreateScriptAssets() {
+    if (!m_scripts || !ImGui::CollapsingHeader("Scripts", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    const auto& assets = m_scripts->Assets();
+    if (assets.empty()) {
+        ImGui::TextDisabled("No behavior classes loaded");
+        return;
+    }
+    const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
+    const float height = std::min(rowHeight * assets.size(), std::max(rowHeight, ImGui::GetContentRegionAvail().y * 0.4f));
+    if (ImGui::BeginChild("##ScriptAssets", ImVec2(0, height))) {
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(assets.size()), rowHeight);
+        while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+            const auto& asset = assets[static_cast<size_t>(row)];
+            const std::string label = asset.file + " / " + asset.className;
+            ImGui::PushID(asset.file.c_str());
+            ImGui::Selectable(label.c_str());
+            DragScript(asset);
+            HandleScriptOpen(asset.file);
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+}
+
+void EditorGUI::DragScript(const ScriptBehavior& asset) {
+    if (!CanEditScene() || !ImGui::BeginDragDropSource()) return;
+    const auto reference = asset.file + '\0' + asset.className;
+    ImGui::SetDragDropPayload(ScriptAssetPayload, reference.data(), reference.size(), ImGuiCond_Once);
+    ImGui::Text("%s / %s", asset.file.c_str(), asset.className.c_str());
+    ImGui::EndDragDropSource();
+}
+
+void EditorGUI::HandleScriptOpen(const std::string& file) {
+    bool open = ImGui::IsItemHovered() && !ImGui::IsItemToggledOpen() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    const bool showPath = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
+    if (ImGui::BeginPopupContextItem()) {
+        if (ImGui::MenuItem("Open in editor")) open = true;
+        ImGui::EndPopup();
+    }
+    if (!open && !showPath) return;
+
+    const auto path = m_scripts->AssetRoot() / "scripts" / std::filesystem::u8path(file);
+    if (showPath) ImGui::SetTooltip("%s\nDouble-click to open in editor", path.u8string().c_str());
+    if (open) {
+        const auto owner = static_cast<HWND>(ImGui::GetWindowViewport()->PlatformHandleRaw);
+        if (!OpenInTextEditor(owner, path)) LOG_ERROR("Could not open script in editor: " + path.u8string());
+    }
+}
+
+void EditorGUI::AcceptScriptDrop(World& world, Entity entity) {
+    if (!m_scripts || !world.IsEntityValid(entity)) return;
+    const auto* payload = ImGui::AcceptDragDropPayload(ScriptAssetPayload);
+    if (!payload || !payload->IsDelivery()) return;
+    const std::string_view reference(static_cast<const char*>(payload->Data), static_cast<size_t>(payload->DataSize));
+    const size_t separator = reference.find('\0');
+    if (separator == std::string_view::npos) return;
+
+    const auto& assets = m_scripts->Assets();
+    const auto asset = std::find_if(assets.begin(), assets.end(), [&](const ScriptBehavior& script) {
+        return script.file == reference.substr(0, separator) && script.className == reference.substr(separator + 1);
+    });
+    if (asset == assets.end()) return;
+
+    const auto* existing = world.GetComponent<ScriptBehaviors>(entity);
+    ScriptBehaviors bindings = existing ? *existing : ScriptBehaviors{};
+    if (std::none_of(bindings.begin(), bindings.end(), [&](const ScriptBehavior& binding) { return binding.Matches(*asset); })) {
+        bindings.push_back(*asset);
+        ChangeScripts(world, entity, std::move(bindings));
+    }
+    m_selectedEntity = entity;
+    m_hasSelectedEntity = true;
+}
+
+void EditorGUI::ChangeScripts(World& world, Entity entity, ScriptBehaviors bindings) {
+    SceneEdit edit{entity, [entity, next = std::move(bindings)](World& target) mutable {
+        if (auto* current = target.GetComponent<ScriptBehaviors>(entity)) {
+            current->swap(next);
+            if (current->empty()) target.RemoveComponent<ScriptBehaviors>(entity);
+        } else if (!next.empty()) {
+            target.AddComponent(entity, next);
+            next.clear();
+        }
+    }};
+    edit.toggle(world);
+    RecordEdit(std::move(edit));
 }
 
 template<typename Component>
@@ -568,6 +711,56 @@ void EditorGUI::EditInspectorValue(const Component& component, Value& field, Wid
     if (widget(value) && value != field) {
         RecordInspectorEdit(component);
         field = std::move(value);
+    }
+}
+
+void EditorGUI::CreateScriptInspector(World& world) {
+    const Entity entity = m_selectedEntity;
+    const bool editable = CanEditScene();
+    const bool open = ImGui::CollapsingHeader("Script Behavior", ImGuiTreeNodeFlags_DefaultOpen);
+    if (editable && ImGui::BeginDragDropTarget()) {
+        AcceptScriptDrop(world, entity);
+        ImGui::EndDragDropTarget();
+    }
+    if (!open) return;
+
+    auto* bindings = world.GetComponent<ScriptBehaviors>(entity);
+    if (!bindings) {
+        if (editable) ImGui::TextDisabled("Drop an Outliner script on this header");
+        return;
+    }
+
+    std::optional<size_t> remove;
+    for (size_t index = 0; index < bindings->size(); ++index) {
+        auto& script = (*bindings)[index];
+        ImGui::PushID(static_cast<int>(index));
+        if (ImGui::TreeNodeEx("##Binding", ImGuiTreeNodeFlags_DefaultOpen, "%s / %s", script.file.c_str(), script.className.c_str())) {
+            ImGui::BeginDisabled(!editable);
+            for (auto& [name, value] : script.fields) {
+                if (auto* number = std::get_if<double>(&value)) {
+                    double input = *number;
+                    if (ImGui::InputDouble(name.c_str(), &input, 0.1, 1.0, "%.3f") && std::isfinite(input) && input != *number) {
+                        RecordInspectorEdit(*bindings);
+                        *number = input;
+                    }
+                } else if (auto* flag = std::get_if<bool>(&value)) {
+                    EditInspectorValue(*bindings, *flag, [&](bool& field) { return ImGui::Checkbox(name.c_str(), &field); });
+                } else {
+                    EditInspectorValue(*bindings, std::get<std::string>(value), [&](std::string& field) {
+                        return ImGui::InputText(name.c_str(), &field);
+                    });
+                }
+            }
+            if (ImGui::SmallButton("Remove")) remove = index;
+            ImGui::EndDisabled();
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+    if (remove) {
+        auto updated = *bindings;
+        updated.erase(updated.begin() + *remove);
+        ChangeScripts(world, entity, std::move(updated));
     }
 }
 
@@ -715,28 +908,7 @@ void EditorGUI::CreateInspector(World* world) {
                 }
             }
             
-            if (auto* script = world->GetComponent<ScriptBehavior>(m_selectedEntity)) {
-                if (ImGui::CollapsingHeader("Script Behavior")) {
-                    ImGui::Text("%s / %s", script->file.c_str(), script->className.c_str());
-                    ImGui::BeginDisabled(m_isPlayMode);
-                    for (auto& [name, value] : script->fields) {
-                        if (auto* number = std::get_if<double>(&value)) {
-                            double input = *number;
-                            if (ImGui::InputDouble(name.c_str(), &input, 0.1, 1.0, "%.3f") && std::isfinite(input) && input != *number) {
-                                RecordInspectorEdit(*script);
-                                *number = input;
-                            }
-                        } else if (auto* flag = std::get_if<bool>(&value)) {
-                            EditInspectorValue(*script, *flag, [&](bool& field) { return ImGui::Checkbox(name.c_str(), &field); });
-                        } else {
-                            EditInspectorValue(*script, std::get<std::string>(value), [&](std::string& field) {
-                                return ImGui::InputText(name.c_str(), &field);
-                            });
-                        }
-                    }
-                    ImGui::EndDisabled();
-                }
-            }
+            if (m_scripts || world->HasComponent<ScriptBehaviors>(m_selectedEntity)) CreateScriptInspector(*world);
 
             // Rigidbody компонент
             if (auto* rigidbody = world->GetComponent<Rigidbody>(m_selectedEntity)) {
@@ -868,11 +1040,24 @@ void EditorGUI::CreateViewport(World* world) {
     drawList->PopClipRect();
 
     if (m_isPlayMode || !world) return;
+    const auto pick = [&] {
+        return m_renderSystem->Pick(*world, (mousePos.x - viewportPos.x) / viewportSize.x,
+            (mousePos.y - viewportPos.y) / viewportSize.y);
+    };
+    const auto* payload = ImGui::GetDragDropPayload();
+    if (payload && payload->IsDataType(ScriptAssetPayload) && m_viewportHovered && m_renderSystem && CanEditScene()) {
+        if (const auto hit = pick(); hit && *hit != NULL_ENTITY) {
+            const ImRect target(viewportPos, viewportEnd);
+            if (ImGui::BeginDragDropTargetViewport(ImGui::GetMainViewport(), &target)) {
+                AcceptScriptDrop(*world, *hit);
+                ImGui::EndDragDropTarget();
+            }
+        }
+    }
     const bool gizmoOwnsMouse = m_hasSelectedEntity && DrawGizmo(world, m_selectedEntity);
     if (m_viewportFocused && !gizmoOwnsMouse && m_renderSystem && !ImGui::IsAnyItemActive() &&
         !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-        if (const auto hit = m_renderSystem->Pick(*world,
-                (mousePos.x - viewportPos.x) / viewportSize.x, (mousePos.y - viewportPos.y) / viewportSize.y)) {
+        if (const auto hit = pick()) {
             m_selectedEntity = *hit;
             m_hasSelectedEntity = *hit != NULL_ENTITY;
         }
@@ -922,6 +1107,12 @@ void EditorGUI::CreateStatistics(World* world, float deltaTime) {
 
 void EditorGUI::CreateAssetBrowser(World* world) {
     if (ImGui::Begin("Content Browser", &m_showAssetBrowser)) {
+        static bool scriptsFolderOpen = false;
+        if (m_scripts && scriptsFolderOpen) {
+            CreateScriptFolder(scriptsFolderOpen);
+            ImGui::End();
+            return;
+        }
         static char search[128]{};
         static AssetType kind = AssetType::Mesh;
         static std::string selection;
@@ -950,35 +1141,31 @@ void EditorGUI::CreateAssetBrowser(World* world) {
         // Bundle assets lead the shelf; keep all project assets accessible through the same filter.
         const auto bundled = [](const AssetInfo* asset) { return asset->path.find("ScriptAssets") != std::string::npos; };
         std::stable_partition(assets.begin(), assets.end(), bundled);
+        const bool showFolder = m_scripts && filter.PassFilter("Scripts");
+        const size_t itemCount = assets.size() + showFolder;
         const int columns = std::clamp(static_cast<int>(ImGui::GetContentRegionAvail().x / 142.0f), 1, 12);
-        if (assets.empty()) ImGui::TextDisabled("%s", catalog.IsRefreshing() ? "Indexing project assets..." : "No matching assets");
+        if (itemCount == 0) ImGui::TextDisabled("%s", catalog.IsRefreshing() ? "Indexing project assets..." : "No matching assets");
         else if (ImGui::BeginTable("##BrowserGrid", columns, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_ScrollY)) {
             ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>((assets.size() + columns - 1) / columns));
+            clipper.Begin(static_cast<int>((itemCount + columns - 1) / columns));
             while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
                 ImGui::TableNextRow();
                 for (int col = 0; col < columns; ++col) {
                     const size_t index = static_cast<size_t>(row * columns + col);
-                    if (index >= assets.size()) break;
+                    if (index >= itemCount) break;
                     ImGui::TableNextColumn();
-                    const auto& asset = *assets[index];
                     ImGui::PushID(static_cast<int>(index));
-                    const bool selected = selection == asset.path;
-                    const auto position = ImGui::GetCursorScreenPos();
-                    const float width = ImGui::GetContentRegionAvail().x;
-                    const bool clicked = ImGui::InvisibleButton("##Asset", ImVec2(width, 70));
-                    const bool hovered = ImGui::IsItemHovered();
-                    auto* draw = ImGui::GetWindowDrawList();
-                    const auto border = selected ? IM_COL32(226, 154, 66, 255) : IM_COL32(47, 60, 75, 255);
-                    draw->AddRectFilled(position, ImVec2(position.x + width, position.y + 70),
-                        hovered ? IM_COL32(35, 46, 60, 255) : IM_COL32(25, 34, 46, 255), 5.0f);
-                    draw->AddRect(position, ImVec2(position.x + width, position.y + 70), border, 5.0f);
-                    draw->PushClipRect(position, ImVec2(position.x + width - 5, position.y + 70), true);
+                    if (showFolder && index == 0) {
+                        if (DrawAssetCard("FOLDER", "Scripts", IM_COL32(248, 179, 89, 255))) scriptsFolderOpen = true;
+                        ImGui::PopID();
+                        continue;
+                    }
+                    const auto& asset = *assets[index - showFolder];
                     const auto tint = asset.type == AssetType::Mesh ? IM_COL32(248, 179, 89, 255) : IM_COL32(125, 210, 204, 255);
-                    draw->AddText(ImVec2(position.x + 9, position.y + 9), tint, asset.type == AssetType::Mesh ? "MESH" :
-                        asset.type == AssetType::Texture ? "TEXTURE" : asset.type == AssetType::Shader ? "SHADER" : "MATERIAL");
-                    draw->AddText(ImVec2(position.x + 9, position.y + 38), IM_COL32(224, 232, 240, 255), asset.name.c_str());
-                    draw->PopClipRect();
+                    const auto* type = asset.type == AssetType::Mesh ? "MESH" : asset.type == AssetType::Texture ? "TEXTURE" :
+                        asset.type == AssetType::Shader ? "SHADER" : "MATERIAL";
+                    const bool clicked = DrawAssetCard(type, asset.name.c_str(), tint, selection == asset.path);
+                    const bool hovered = ImGui::IsItemHovered();
                     if (clicked || (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))) selection = asset.path;
                     if (hovered) {
                         auto* selectedMesh = m_hasSelectedEntity && !m_isPlayMode &&
@@ -1003,6 +1190,43 @@ void EditorGUI::CreateAssetBrowser(World* world) {
         }
     }
     ImGui::End();
+}
+
+void EditorGUI::CreateScriptFolder(bool& open) {
+    if (ImGui::Button("Assets")) open = false;
+    ImGui::SameLine();
+    ImGui::TextUnformatted("/ Scripts");
+    ImGui::SameLine();
+    static char search[128]{};
+    ImGui::SetNextItemWidth(168.0f);
+    ImGui::InputTextWithHint("##ScriptsSearch", "Search scripts", search, sizeof(search));
+    const ImGuiTextFilter filter(search);
+
+    if (ImGui::BeginChild("##ScriptFiles")) {
+        bool hasMatches = false;
+        const auto& assets = m_scripts->Assets();
+        for (const auto& file : m_scripts->SourceFiles()) {
+            if (!filter.PassFilter(file.c_str())) continue;
+            hasMatches = true;
+            const auto first = std::lower_bound(assets.begin(), assets.end(), file,
+                [](const ScriptBehavior& asset, const std::string& name) { return asset.file < name; });
+            const auto end = std::find_if(first, assets.end(), [&](const ScriptBehavior& asset) { return asset.file != file; });
+            const auto flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow;
+            const bool expanded = ImGui::TreeNodeEx(file.c_str(), first == end ? flags | ImGuiTreeNodeFlags_Leaf : flags);
+            if (end - first == 1) DragScript(*first);
+            HandleScriptOpen(file);
+            if (expanded) {
+                for (auto asset = first; asset != end; ++asset) {
+                    ImGui::Selectable(asset->className.c_str());
+                    DragScript(*asset);
+                    HandleScriptOpen(file);
+                }
+                ImGui::TreePop();
+            }
+        }
+        if (!hasMatches) ImGui::TextDisabled("No matching Python files");
+    }
+    ImGui::EndChild();
 }
 
 void EditorGUI::CreateConsole() {
@@ -1080,7 +1304,7 @@ void EditorGUI::CreateToolbar(World* world) {
         ImGui::TextDisabled("|");
         ImGui::SameLine(0, 14);
         const bool loading = !m_sceneLoad.IsComplete() || bool(m_buildWorld);
-        ImGui::BeginDisabled(loading || (m_scripts && m_scripts->IsReloading()));
+        ImGui::BeginDisabled(!m_isPlayMode && (loading || (m_scripts && m_scripts->IsReloading())));
         ImGui::PushStyleColor(ImGuiCol_Button, m_isPlayMode ? ImVec4(0.55f, 0.23f, 0.20f, 1) : ImVec4(0.63f, 0.37f, 0.12f, 1));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, m_isPlayMode ? ImVec4(0.71f, 0.29f, 0.23f, 1) : ImVec4(0.77f, 0.46f, 0.16f, 1));
         if (ImGui::Button(m_isPlayMode ? "Stop  [Esc]" : "Play", ImVec2(88, 0))) {
@@ -1485,13 +1709,18 @@ void EditorGUI::SaveScene(World* world, const char* path) {
         if (auto* hierarchy = world->GetComponent<Hierarchy>(entity)) {
             file << ",\n      \"hierarchy\": { \"parent\": " << hierarchy->parent << " }";
         }
-        if (const auto* script = world->GetComponent<ScriptBehavior>(entity)) {
-            nlohmann::json fields = nlohmann::json::object();
-            for (const auto& [name, value] : script->fields) {
-                std::visit([&](const auto& field) { fields[name] = field; }, value);
+        if (const auto* bindings = world->GetComponent<ScriptBehaviors>(entity); bindings && !bindings->empty()) {
+            auto scripts = nlohmann::json::array();
+            for (const auto& script : *bindings) {
+                auto fields = nlohmann::json::object();
+                for (const auto& [name, value] : script.fields) {
+                    std::visit([&](const auto& field) { fields[name] = field; }, value);
+                }
+                scripts.push_back({{"file", script.file}, {"class", script.className}, {"fields", std::move(fields)}});
             }
-            const nlohmann::json behavior = {{"file", script->file}, {"class", script->className}, {"fields", fields}};
-            file << ",\n      \"script\": " << behavior.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            const bool single = scripts.size() == 1;
+            file << (single ? ",\n      \"script\": " : ",\n      \"scripts\": ")
+                << (single ? scripts.front() : scripts).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
         }
 
         file << "\n    }";
@@ -1660,7 +1889,7 @@ void EditorGUI::PumpSceneLoad(World* world) {
     world->SwapScene(*m_buildWorld);
     ClearEditHistory();
     ClearSelection();
-    for (Entity entity : world->GetEntitiesWith<ScriptBehavior>()) {
+    for (Entity entity : world->GetEntitiesWith<ScriptBehaviors>()) {
         const auto* tag = world->GetComponent<Tag>(entity);
         if (tag && tag->name == "Player") {
             m_selectedEntity = entity;
@@ -1706,9 +1935,10 @@ void EditorGUI::CreateScriptPanel(World* world) {
         if (ImGui::Button("Open Relay Station")) OpenShowcase(world);
         ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::BeginDisabled(m_isPlayMode || m_scripts->IsReloading());
+        ImGui::BeginDisabled(m_scripts->IsReloading());
         if (ImGui::Button("Reload scripts")) m_scripts->RequestReload();
         ImGui::EndDisabled();
+        ImGui::TextWrapped("Watching %s", (m_scripts->AssetRoot() / "scripts").u8string().c_str());
         ImGui::TextWrapped("%s", m_scripts->ReloadStatus().c_str());
         if (!m_scripts->GameStatus().empty()) ImGui::TextWrapped("%s", m_scripts->GameStatus().c_str());
     }

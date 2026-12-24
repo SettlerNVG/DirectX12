@@ -82,11 +82,18 @@ private:
     
     // Создание панелей
     void CreateSceneHierarchy(World* world);
+    void CreateScriptAssets();
+    void DragScript(const ScriptBehavior& asset);
+    void HandleScriptOpen(const std::string& file);
+    void CreateScriptInspector(World& world);
+    void AcceptScriptDrop(World& world, uint32_t entity);
+    void ChangeScripts(World& world, uint32_t entity, ScriptBehaviors bindings);
     void CreateInspector(World* world);
     void CreateViewport(World* world);
     void CreateStatistics(World* world, float deltaTime);
     void CreateToolbar(World* world);
     void CreateAssetBrowser(World* world);
+    void CreateScriptFolder(bool& open);
     void CreateConsole();
     void CreateLabPanel();
     void CreateScriptPanel(World* world);
