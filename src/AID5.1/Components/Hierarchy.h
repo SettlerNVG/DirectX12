@@ -1,8 +1,13 @@
 #pragma once
 
 #include "../ECS/Entity.h"
+#include <DirectXMath.h>
 #include <vector>
 #include <algorithm>
+
+class World;
+DirectX::XMMATRIX ParentMatrix(const World& world, Entity entity);
+DirectX::XMFLOAT3 WorldPosition(const World& world, Entity entity);
 
 // Компонент иерархии для родительско-дочерних отношений
 struct Hierarchy {

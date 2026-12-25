@@ -4,7 +4,9 @@
 #include "../Resources/CreateSceneEntity.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
+#include <future>
 #include <stdexcept>
 #include <thread>
 
@@ -15,7 +17,7 @@ void Check(bool condition, const char* message) {
 
 class TestOutput final : public AudioOutput {
 public:
-    size_t queued = 0;
+    size_t queued = 0, silentBlocks = 0;
     double left = 0, right = 0;
     bool lost = false;
 
@@ -31,13 +33,14 @@ public:
             left += double(block[2 * i]) * block[2 * i];
             right += double(block[2 * i + 1]) * block[2 * i + 1];
         }
+        if (left == 0 && right == 0) ++silentBlocks;
     }
     void Reset() override { queued = 0; }
 };
 }
 
 void RunAudioTest() {
-    JobSystem jobs({2, 2});
+    JobSystem jobs({2, 1});
     AudioScene scene(jobs);
     auto& audio = scene.engine;
     auto output = std::make_unique<TestOutput>();
@@ -80,12 +83,30 @@ void RunAudioTest() {
     scene.Stress(world);
     Check(audio.Stats().voices == AudioEngine::VoiceLimit && audio.Stats().rejected && audio.Stats().stolen,
         "Voice priority failed");
+    const auto pulse = document.entities.at(2).emitter.value().sound;
+    auto missing = pulse;
+    missing.path += ".missing";
+    const auto stolen = audio.Stats().stolen;
+    const auto badVoice = audio.Play(scene.Beacon(), missing, {});
+    Check(badVoice && audio.Stats().stolen == stolen, "Replaced a voice before loading");
+    settle();
+    Check(!audio.Playing(badVoice) && audio.Error().find(missing.path) != std::string::npos &&
+        audio.Stats().voices == AudioEngine::VoiceLimit && audio.Stats().stolen == stolen,
+        "Missing clip displaced a playing voice or was not reported");
+    auto streamedPulse = pulse;
+    streamedPulse.streaming = true;
+    const auto replacement = audio.Play(scene.Beacon(), streamedPulse, {});
+    Check(replacement && audio.Stats().stolen == stolen, "Replaced a voice before decoding");
+    settle();
+    Check(audio.Playing(replacement) && audio.Stats().stolen == stolen + 1 &&
+        audio.Stats().voices == AudioEngine::VoiceLimit, "Ready clip did not replace a low priority voice");
     scene.RemoveBeacon(world);
     consume(60);
     Check(audio.Stats().voices == 1 && audio.Stats().clips == 0, "Deleted beacon retained audio");
+    const auto silentBlocks = sink.silentBlocks;
     consume(4000);
     Check(audio.Stats().streamSeconds > 80 && !audio.Stats().underruns && audio.Stats().bufferedFrames <= 48000 &&
-        sink.left + sink.right > 0,
+        sink.silentBlocks == silentBlocks,
         "Streaming or loop failed");
     audio.SetVolume(AudioBus::Ambience, 0);
     consume(3);
@@ -99,22 +120,93 @@ void RunAudioTest() {
     settle();
     Check(!audio.Stats().streams && !audio.Stats().voices, "Stream leaked on restart");
 
+    // Keep the single streaming worker busy until the cancelled reads fill the queue.
+    audio.SetVolume(AudioBus::Ambience, .6f);
+    JobGroup blocker;
+    auto entered = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    const auto resume = release.get_future().share();
+    Check(jobs.Submit(blocker, [entered, resume] {
+        entered->set_value();
+        resume.wait();
+    }, JobLane::Streaming, JobPriority::High), "Could not occupy streaming worker");
+    Check(entered->get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready, "Worker timeout");
+    for (size_t i = 0; i < 2 * AudioEngine::VoiceLimit; ++i) {
+        scene.Update(world, camera, true, 0, false, false);
+        scene.Stop();
+    }
+    scene.Update(world, camera, true, 0, false, false);
+    Check(audio.Stats().pending == 2 * AudioEngine::VoiceLimit, "Loading queue overflow");
+    release.set_value();
+    jobs.Wait(blocker);
+    settle();
+    consume(3);
+    Check(audio.Stats().voices == 1 && audio.Stats().streams == 1 && sink.left + sink.right > 0,
+        "Rain did not resume after the loading queue drained");
+    scene.Stop();
+
+    // Keep the output queue full during decoding so each position measures the same PCM samples.
+    const auto energy = [&](const AudioSource& source, AudioPoint position) {
+        audio.StopAll();
+        sink.queued = AudioOutput::QueueDepth;
+        Check(audio.Play(1, source, position) != 0, "Spatial test playback failed");
+        settle();
+        consume(3);
+        return sink.left + sink.right;
+    };
+    auto sound = pulse;
+    sound.radius = 8;
+    const double center = energy(sound, {});
+    const double halfway = energy(sound, {0, 4, 0});
+    Check(center > 0 && std::abs(halfway / center - .25) < .001, "Half radius must give half amplitude");
+    Check(energy(sound, {0, 8, 0}) == 0 && energy(sound, {6, 8, 0}) == 0 &&
+        audio.Stats().duckGain == 1, "Out-of-range audio leaked or ducked ambience");
+    sound.spatial = false;
+    const double background = energy(sound, {});
+    Check(background > 0 && energy(sound, {100, 50, -100}) == background, "2D output changed with distance");
+    audio.StopAll();
+    sound.spatial = true;
+    sound.loop = true;
+    sound.streaming = true;
+    audio.SetEffects(true, true, true, true);
+    const auto loop = audio.Play(1, sound, {});
+    settle();
+    consume(14);
+    Check(sink.left + sink.right > 0, "Silent loop inside sphere");
+    const double beforeExit = audio.Stats().streamSeconds;
+    audio.SetListener({0, 0, 8}, {1, 0, 0});
+    consume(1);
+    Check(sink.left + sink.right == 0, "Filter or echo leaked at the boundary");
+    const auto muted = sink.silentBlocks;
+    consume(24);
+    Check(sink.silentBlocks == muted + 24 && audio.Playing(loop) && audio.Stats().streamSeconds > beforeExit,
+        "Muted loop stopped or leaked beyond the sphere");
+    audio.SetListener({0, 0, 1}, {1, 0, 0});
+    consume(3);
+    Check(sink.left + sink.right > 0, "Loop did not resume on re-entry");
+    audio.StopAll();
+    audio.SetEffects(false, false, true, true);
+
     audio.SetListener({0, 0, 0}, {1, 0, 0});
-    const auto pulse = document.entities.at(2).emitter.value().sound;
     auto invalid = pulse;
+    invalid.radius = 0;
+    Check(!audio.Play(1, invalid, {}), "Invalid radius accepted");
+    invalid.radius = pulse.radius;
     invalid.gain = 2;
     Check(!audio.Play(1, invalid, {}), "Invalid gain accepted");
     const auto id = audio.Play(1, pulse, {4, 0, 0});
     settle();
     consume(3);
     Check(sink.left == 0 && sink.right > 0, "Right channel failed");
+    audio.SetListener({0, 0, 0}, {-1, 0, 0});
+    consume(4);
+    Check(sink.left > sink.right, "Turning the listener did not reverse the stereo image");
+    audio.SetListener({0, 0, 0}, {1, 0, 0});
     audio.Move(1, {-4, 0, 0});
     consume(4);
     Check(sink.left > sink.right, "Left channel failed");
     audio.Stop(id);
     Check(!audio.Playing(id), "Stop failed");
-    auto missing = pulse;
-    missing.path += ".missing";
     audio.Play(1, missing, {});
     settle();
     Check(!audio.Error().empty() && !audio.Stats().voices, "Missing file not reported");

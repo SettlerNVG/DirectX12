@@ -11,6 +11,7 @@ enum class AssetType {
     Texture,
     Shader,
     Material,
+    Audio,
     Other
 };
 

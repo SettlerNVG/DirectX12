@@ -131,6 +131,8 @@ set(HEADERS
     
     # Rendering
     Rendering/Material.h
+    Rendering/MaterialJson.h
+    Rendering/SurfaceShader.h
     Rendering/RenderAdapter.h
     Rendering/PrimitiveGeometry.h
     Rendering/D3D12Adapter.h
@@ -164,6 +166,7 @@ target_link_libraries(${PROJECT_NAME} "${AID51_PYTHON}/lib/python311.lib")
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E tar xf "${AID51_PYTHON}/python-3.11.9-embed-amd64.zip"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ScriptAssets" "$<TARGET_FILE_DIR:${PROJECT_NAME}>/ScriptAssets"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/Assets" "$<TARGET_FILE_DIR:${PROJECT_NAME}>/Assets"
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
     VERBATIM
 )

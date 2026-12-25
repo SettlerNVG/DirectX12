@@ -6,7 +6,7 @@
      "audio": {"path": "Rain.wav", "bus": "ambience", "streaming": true, "loop": true, "spatial": false, "priority": 3}},
     {"id": 3, "tag": "Beacon", "transform": {"position": [1.5, 1.5, 2]},
      "meshRenderer": {"primitiveType": 2, "color": [0.2, 0.85, 1, 1], "materialAssetPath": "../Materials/Unlit.mat"},
-     "audio": {"path": "Beacon.wav", "action": "pulse", "priority": 2}},
+     "audio": {"path": "Beacon.wav", "action": "pulse", "priority": 2, "radius": 18}},
     {"id": 4, "tag": "Gate", "transform": {"position": [0, 1.5, -1], "scale": [2.4, 3, 0.25]},
      "meshRenderer": {"primitiveType": 2, "color": [0.95, 0.55, 0.18, 1]}, "audioGate": true,
      "audio": {"path": "Latch.wav", "action": "gate", "priority": 2, "spatial": false}},

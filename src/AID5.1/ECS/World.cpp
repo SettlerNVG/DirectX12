@@ -1,8 +1,29 @@
 #include "World.h"
 #include "../Components/Hierarchy.h"
+#include "../Components/Transform.h"
 #include "../Utils/Logger.h"
 #include <algorithm>
 #include <stdexcept>
+
+DirectX::XMMATRIX ParentMatrix(const World& world, Entity entity) {
+    auto matrix = DirectX::XMMatrixIdentity();
+    for (size_t depth = 0; depth < world.GetAllEntities().size(); ++depth) {
+        const auto* link = world.GetComponent<Hierarchy>(entity);
+        if (!link || !link->HasParent()) break;
+        entity = link->parent;
+        if (const auto* transform = world.GetComponent<Transform>(entity)) matrix *= transform->GetMatrix();
+    }
+    return matrix;
+}
+
+DirectX::XMFLOAT3 WorldPosition(const World& world, Entity entity) {
+    const auto* transform = world.GetComponent<Transform>(entity);
+    if (!transform) return {};
+    DirectX::XMFLOAT3 result;
+    DirectX::XMStoreFloat3(&result, DirectX::XMVector3TransformCoord(
+        DirectX::XMLoadFloat3(&transform->position), ParentMatrix(world, entity)));
+    return result;
+}
 
 World::World() 
     : m_nextEntityId(1) {

@@ -13,6 +13,9 @@ using AudioPoint = std::array<float, 3>;
 enum class AudioBus { Ambience, Sfx };
 
 struct AudioSource {
+    static constexpr float MinRadius = 0.1f;
+    static constexpr float MaxRadius = 1e6f;
+
     std::string path;
     AudioBus bus = AudioBus::Sfx;
     bool spatial = true;
@@ -20,6 +23,13 @@ struct AudioSource {
     bool streaming = false;
     int priority = 1;
     float gain = 1;
+    float radius = 10.0f;
+
+    bool ValidRadius() const { return radius >= MinRadius && radius <= MaxRadius; }
+    float DistanceGain(float distance) const {
+        if (!spatial) return 1.0f;
+        return distance < radius ? 1.0f - distance / radius : 0.0f;
+    }
 };
 
 struct AudioStats {
@@ -47,6 +57,7 @@ class AudioEngine {
 public:
     using Voice = uint64_t;
     static constexpr size_t VoiceLimit = 12;
+    static constexpr size_t MaxClipFrames = AudioOutput::Rate * 10;
     explicit AudioEngine(JobSystem& jobs);
     ~AudioEngine();
 

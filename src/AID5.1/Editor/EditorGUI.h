@@ -9,6 +9,7 @@
 #include <vector>
 #include <functional>
 #include <unordered_map>
+#include "../Components/MeshRenderer.h"
 #include "../Jobs/JobSystem.h"
 #include "../Resources/ResourceManager.h"
 #include "../Resources/SceneLoader.h"
@@ -18,6 +19,10 @@ class World;
 class RenderAdapter;
 class RenderSystem;
 class ScriptSystem;
+enum class AssetType;
+struct AssetInfo;
+struct ImDrawList;
+struct ImGuiTextFilter;
 struct ImGui_ImplDX12_InitInfo;
 
 // Главный класс редактора ImGui
@@ -83,7 +88,20 @@ private:
     
     // Создание панелей
     void CreateSceneHierarchy(World* world);
-    void CreateScriptAssets();
+    void CreateScriptAssets(const ImGuiTextFilter& filter);
+    void HandleMaterialAsset(const AssetInfo& asset, bool clicked);
+    void HandlePlaceableAsset(World& world, const AssetInfo& asset, bool clicked);
+    void PlaceAsset(World& world, AssetType type, const std::string& path, const DirectX::XMFLOAT3& position);
+    void AcceptObjectDrop(World& world, uint32_t entity);
+    void PumpMeshDrops(World& world);
+    void ChangeEmitter(World& world, uint32_t entity, std::optional<AudioEmitter> emitter);
+    void CreateAudioInspector(World& world);
+    uint32_t DrawAudioMarkers(World& world, ImDrawList& draw);
+    void OpenMaterialPreview(const std::string& path, const MeshRenderer* source = nullptr);
+    bool CreateMaterialPreview(World& world);
+    void EditMaterialParameters(MeshRenderer& mesh, const std::string& path,
+        std::optional<MaterialOverrides>& instance, bool preview, bool layer = false);
+    void EditMaterialLayers(MeshRenderer& mesh, bool preview);
     void DragScript(const ScriptBehavior& asset);
     void HandleScriptOpen(const std::string& file);
     void CreateScriptInspector(World& world);
@@ -94,9 +112,9 @@ private:
     void CreateStatistics(World* world, float deltaTime);
     void CreateToolbar(World* world);
     void CreateAssetBrowser(World* world);
-    void CreateScriptFolder(bool& open);
     void CreateConsole();
-    void CreateLabPanel();
+    void CreateJobPanel();
+    void CreateMaterialPanel();
     void CreateScriptPanel(World* world);
     void PumpSceneLoad(World* world);
     void RetireScene(std::unique_ptr<World> world);
@@ -143,11 +161,27 @@ private:
     size_t m_editCursor = 0;
     uint32_t m_editControl = 0;
     uint32_t m_gizmoEditEntity = 0;
+    float m_gizmoStartRadius = 0;
+
+    struct MeshDrop {
+        ResourceHandle resource;
+        DirectX::XMFLOAT3 position;
+    };
+    std::vector<MeshDrop> m_meshDrops;
+
+    struct MaterialPreview {
+        MeshRenderer mesh;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        float yaw = 0.3f, pitch = -0.15f, distance = 3.9f;
+        bool open = false, focus = false, visible = false;
+    } m_preview;
     
     // Режим редактора
     bool m_isPlayMode;
     std::string m_sceneName = "Sandbox";
     bool m_resetLayout = false;
+    bool m_layoutInitialized = false;
     
     // Gizmo настройки
     GizmoOperation m_gizmoOperation;

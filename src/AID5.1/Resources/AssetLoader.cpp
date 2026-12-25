@@ -83,8 +83,10 @@ MeshData LoadTextMesh(const std::vector<uint8_t>& bytes, const CancelCheck& canc
             AssetVertex v;
             if (!(row >> v.position[0] >> v.position[1] >> v.position[2] >> v.normal[0] >> v.normal[1] >> v.normal[2])) throw std::runtime_error("Malformed vertex");
             if (mesh.vertices.size() >= vertices) throw std::runtime_error("Too many vertices");
-            // Existing textbook meshes have no UVs; a planar mapping makes textures visible.
-            v.uv = {v.position[0] * 0.1f, v.position[2] * 0.1f};
+            // A neutral preview color keeps the untextured models readable under the studio lights.
+            v.color = {0.65f, 0.68f, 0.72f, 1.0f};
+            // Textbook meshes store normals but no UVs. Use the dominant axis on each side.
+            v.uv = ProjectFaceUV({v.position[0] * 0.1f, v.position[1] * 0.1f, v.position[2] * 0.1f}, v.normal);
             mesh.vertices.push_back(v);
         } else if (section == Section::Indices) {
             uint32_t a, b, c;
@@ -120,6 +122,7 @@ MeshData LoadObj(const std::vector<uint8_t>& bytes, const CancelCheck& cancelled
                 if (positions.size() >= 1000000) throw std::runtime_error("OBJ exceeds vertex limit");
                 AssetVertex vertex;
                 vertex.position = value;
+                vertex.normal = {};
                 std::array<float, 3> color{};
                 // OBJ files may append normalized RGB after XYZ. A standalone W still uses white.
                 if (row >> color[0] >> color[1] >> color[2]) {
@@ -136,21 +139,43 @@ MeshData LoadObj(const std::vector<uint8_t>& bytes, const CancelCheck& cancelled
             if (uvs.size() >= 1000000) throw std::runtime_error("OBJ exceeds UV limit");
             uvs.push_back(value);
         } else if (type == "f") {
-            std::vector<uint32_t> face; std::string token;
+            std::vector<uint32_t> face, missingUvs;
+            std::string token;
             while (row >> token) {
                 if (token[0] == '#') break;
                 if (face.size() >= 1024 || mesh.vertices.size() >= 1000000) throw std::runtime_error("OBJ face or mesh exceeds limit");
                 const auto slash = token.find('/');
                 const auto second = slash == std::string::npos ? slash : token.find('/', slash + 1);
                 AssetVertex v = positions.at(ObjIndex(token.substr(0, slash), positions.size()));
+                bool hasUv = false;
                 if (slash != std::string::npos) {
                     const auto uv = token.substr(slash + 1, second == std::string::npos ? second : second - slash - 1);
-                    if (!uv.empty()) v.uv = uvs.at(ObjIndex(uv, uvs.size()));
+                    if (!uv.empty()) {
+                        v.uv = uvs.at(ObjIndex(uv, uvs.size()));
+                        hasUv = true;
+                    }
                     if (second != std::string::npos && second + 1 < token.size()) v.normal = normals.at(ObjIndex(token.substr(second + 1), normals.size()));
                 }
-                face.push_back(static_cast<uint32_t>(mesh.vertices.size())); mesh.vertices.push_back(v);
+                const auto index = static_cast<uint32_t>(mesh.vertices.size());
+                if (!hasUv) missingUvs.push_back(index);
+                face.push_back(index);
+                mesh.vertices.push_back(v);
             }
             if (face.size() < 3) throw std::runtime_error("OBJ face has fewer than three vertices");
+            if (!missingUvs.empty()) {
+                std::array<float, 3> normal{};
+                for (size_t i = 0; i < face.size(); ++i) {
+                    const auto& a = mesh.vertices[face[i]].position;
+                    const auto& b = mesh.vertices[face[(i + 1) % face.size()]].position;
+                    normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                    normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                    normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
+                }
+                for (const auto index : missingUvs) {
+                    auto& vertex = mesh.vertices[index];
+                    vertex.uv = ProjectFaceUV(vertex.position, normal);
+                }
+            }
             for (size_t i = 1; i + 1 < face.size(); ++i) mesh.indices.insert(mesh.indices.end(), {face[0], face[i], face[i + 1]});
         }
     }
@@ -177,14 +202,15 @@ TextureData LoadDds(std::vector<uint8_t> bytes) {
         if (bytes.size() < 148 || U32(bytes, 132) != 3 || U32(bytes, 140) != 1 || (U32(bytes, 136) & 4)) throw std::runtime_error("Unsupported DDS DX10 dimension");
         const auto format = U32(bytes, 128); offset = 148;
         switch (format) {
-            case 28: result.format = TextureFormat::Rgba8; break;
-            case 87: result.format = TextureFormat::Bgra8; break;
-            case 71: result.format = TextureFormat::BC1; blockBytes = 8; break;
-            case 74: result.format = TextureFormat::BC2; blockBytes = 16; break;
-            case 77: result.format = TextureFormat::BC3; blockBytes = 16; break;
+            // The material slot determines color space. Keep the underlying samples linear.
+            case 28: case 29: result.format = TextureFormat::Rgba8; break;
+            case 87: case 91: result.format = TextureFormat::Bgra8; break;
+            case 71: case 72: result.format = TextureFormat::BC1; blockBytes = 8; break;
+            case 74: case 75: result.format = TextureFormat::BC2; blockBytes = 16; break;
+            case 77: case 78: result.format = TextureFormat::BC3; blockBytes = 16; break;
             case 80: result.format = TextureFormat::BC4; blockBytes = 8; break;
             case 83: result.format = TextureFormat::BC5; blockBytes = 16; break;
-            case 98: result.format = TextureFormat::BC7; blockBytes = 16; break;
+            case 98: case 99: result.format = TextureFormat::BC7; blockBytes = 16; break;
             default: throw std::runtime_error("Unsupported DDS DXGI format");
         }
     } else if (fourcc == 0 && U32(bytes, 88) == 32 && U32(bytes, 96) == 0xFF00 && U32(bytes, 104) == 0xFF000000) {

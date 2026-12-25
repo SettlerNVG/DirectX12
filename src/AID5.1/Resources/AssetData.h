@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,6 +16,14 @@ struct AssetVertex {
     std::array<float, 2> uv{};
     std::array<float, 3> normal{0, 1, 0};
 };
+
+// Project an unwrapped face along the axis where it has the largest area.
+inline std::array<float, 2> ProjectFaceUV(const std::array<float, 3>& p, const std::array<float, 3>& normal) {
+    const float x = std::abs(normal[0]), y = std::abs(normal[1]), z = std::abs(normal[2]);
+    if (y > x && y > z) return {0.5f + p[0], 0.5f + (normal[1] > 0 ? p[2] : -p[2])};
+    if (x > z) return {0.5f + (normal[0] > 0 ? p[2] : -p[2]), 0.5f - p[1]};
+    return {0.5f + (normal[2] > 0 ? -p[0] : p[0]), 0.5f - p[1]};
+}
 struct MeshBounds {
     std::array<float, 3> minimum{}, maximum{};
 };

@@ -1,14 +1,16 @@
 #include "AudioScene.h"
 #include "../Components/Transform.h"
 #include "../Components/Camera.h"
+#include "../Components/Hierarchy.h"
 #include "../Components/MeshRenderer.h"
 #include "../ECS/World.h"
 #include <algorithm>
 #include <cmath>
 
 namespace {
-AudioPoint Position(const Transform& t) {
-    return {t.position.x, t.position.y, t.position.z};
+AudioPoint Position(const World& world, Entity entity) {
+    const auto p = WorldPosition(world, entity);
+    return {p.x, p.y, p.z};
 }
 }
 
@@ -36,7 +38,9 @@ void AudioScene::Update(World& world, Entity camera, bool playing, float movemen
         engine.Update();
         return;
     }
-    engine.SetListener(Position(*listener), {std::sin(view->yaw), 0, -std::cos(view->yaw)});
+    DirectX::XMFLOAT3 right;
+    DirectX::XMStoreFloat3(&right, view->GetRight());
+    engine.SetListener({listener->position.x, listener->position.y, listener->position.z}, {right.x, right.y, right.z});
     for (auto id : owners) {
         if (!world.GetComponent<AudioEmitter>(id) || !world.GetComponent<Transform>(id))
             engine.StopOwner(id);
@@ -51,7 +55,7 @@ void AudioScene::Update(World& world, Entity camera, bool playing, float movemen
         if (toggleGate) gate.open = !gate.open;
         gateOpen = gate.open;
         if (auto* mesh = world.GetComponent<MeshRenderer>(id)) mesh->visible = !gate.open;
-        if (!gate.open) engine.SetObstacle(Position(transform), {
+        if (!gate.open) engine.SetObstacle(Position(world, id), {
             std::abs(transform.scale.x) * .5f, std::abs(transform.scale.y) * .5f, std::abs(transform.scale.z) * .5f});
     }
     for (auto id : owners) {
@@ -60,11 +64,13 @@ void AudioScene::Update(World& world, Entity camera, bool playing, float movemen
         if (emitter.action == AudioEmitter::Action::Pulse) {
             beacon = id;
             transform.position.x = std::clamp(transform.position.x + movement, -8.f, 8.f);
-            if (pulse) signal = engine.Play(id, emitter.sound, Position(transform));
+        }
+        const auto position = Position(world, id);
+        if (emitter.action == AudioEmitter::Action::Pulse) {
+            if (pulse) signal = engine.Play(id, emitter.sound, position);
             if (auto* mesh = world.GetComponent<MeshRenderer>(id))
                 mesh->color = engine.Playing(signal) ? DirectX::XMFLOAT4(1, 1, 1, 1) : DirectX::XMFLOAT4(.2f, .85f, 1, 1);
         }
-        const auto position = Position(transform);
         engine.Move(id, position);
         if ((!active && emitter.action == AudioEmitter::Action::Start) ||
             (toggleGate && emitter.action == AudioEmitter::Action::Gate))
@@ -83,8 +89,9 @@ void AudioScene::Stress(World& world) {
     auto sound = emitter->sound;
     sound.priority = 0;
     sound.gain = .05f;
-    for (size_t i = 0; i < 32; ++i) engine.Play(beacon, sound, Position(*transform));
-    signal = engine.Play(beacon, emitter->sound, Position(*transform));
+    const auto position = Position(world, beacon);
+    for (size_t i = 0; i < 32; ++i) engine.Play(beacon, sound, position);
+    signal = engine.Play(beacon, emitter->sound, position);
 }
 
 void AudioScene::RemoveBeacon(World& world) {

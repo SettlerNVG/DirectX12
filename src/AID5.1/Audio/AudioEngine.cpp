@@ -13,7 +13,6 @@
 namespace {
 using Frame = std::array<float, 2>;
 constexpr size_t Chunk = AudioOutput::Rate / 2;
-constexpr size_t MaxClipFrames = AudioOutput::Rate * 10;
 constexpr size_t Fade = 240;
 
 uint32_t Read32(const uint8_t* b) {
@@ -73,7 +72,7 @@ public:
 
     std::vector<Frame> Decode(bool streaming, bool loop, const std::atomic<bool>& cancel) {
         ZoneScopedN("Audio.Decode");
-        if (!streaming && frames > MaxClipFrames) throw std::runtime_error("Clip over 10 s requires streaming");
+        if (!streaming && frames > AudioEngine::MaxClipFrames) throw std::runtime_error("Clip over 10 s requires streaming");
         const size_t count = streaming ? std::min(frames, Chunk) : frames;
         std::vector<Frame> result;
         result.reserve(count);
@@ -161,6 +160,12 @@ bool Intersects(AudioPoint a, AudioPoint b, AudioPoint center, AudioPoint half) 
     return true;
 }
 
+struct EchoLine {
+    std::array<Frame, AudioOutput::Rate / 5> samples{};
+    size_t index = 0, remaining = 0;
+    float wet = 0;
+};
+
 struct VoiceState {
     AudioEngine::Voice id;
     Entity owner;
@@ -169,16 +174,33 @@ struct VoiceState {
     std::shared_ptr<Clip> clip;
     size_t index = 0;
     uint64_t played = 0;
-    Frame gain{}, filter{};
+    Frame gain{}, filter{}, low{};
+    std::unique_ptr<EchoLine> delay;
     bool done = false;
+
+    void Stop() {
+        done = true;
+        delay.reset();
+    }
 };
+
+auto LowestPriority(std::vector<VoiceState>& voices) {
+    return std::min_element(voices.begin(), voices.end(),
+        [](const auto& a, const auto& b) { return a.source.priority < b.source.priority; });
+}
 }
 
 struct AudioEngine::Impl {
+    enum class Admission { Started, Waiting, Rejected };
+
     explicit Impl(JobSystem& pool) : jobs(pool) {}
     JobSystem& jobs;
     std::unique_ptr<AudioOutput> output;
     std::vector<VoiceState> voices;
+    // Finished clips can still have an echo. Keep its position without occupying a voice or retaining the clip.
+    std::vector<VoiceState> tails;
+    // Requests waiting for a loading slot or for a replacement clip to finish decoding.
+    std::vector<VoiceState> waiting;
     std::vector<std::shared_ptr<Clip>> clips;
     Voice next = 1;
     AudioStats stats;
@@ -186,14 +208,68 @@ struct AudioEngine::Impl {
     AudioPoint listener{}, right{1, 0, 0}, center{}, half{};
     bool obstacle = false, lowPass = false, echo = false, duck = true, occlusion = true;
     float ambience = .6f, sfx = .8f;
-    std::array<Frame, AudioOutput::Rate / 5> delay{};
-    size_t delayIndex = 0, tailFrames = 0;
-    Frame low{};
-    float wet = 0;
     bool submitted = false;
 
+    std::shared_ptr<Clip> Load(const AudioSource& source) {
+        if (!source.streaming) {
+            for (const auto& clip : clips) {
+                if (!clip->streaming && !clip->cancelled.load() && clip->path == source.path)
+                    return clip;
+            }
+        }
+        // Cancelled reads still own their buffers until the workers finish.
+        if (clips.size() >= 2 * VoiceLimit) return {};
+        auto clip = std::make_shared<Clip>();
+        clip->path = source.path;
+        clip->streaming = source.streaming;
+        clip->loop = source.loop;
+        clips.push_back(clip);
+        clip->Request(jobs);
+        return clip;
+    }
+
+    Admission TryStart(VoiceState& request) {
+        auto victim = voices.end();
+        if (voices.size() >= VoiceLimit) {
+            victim = LowestPriority(voices);
+            if (victim->source.priority >= request.source.priority) {
+                ++stats.rejected;
+                return Admission::Rejected;
+            }
+        }
+        if (!request.clip) request.clip = Load(request.source);
+        if (!request.clip) return Admission::Waiting;
+        if (request.clip->failed) {
+            error = request.clip->path + ": " + request.clip->error;
+            return Admission::Rejected;
+        }
+        if (victim != voices.end()) {
+            // Only replace a working voice once the new clip has playable samples.
+            if (!request.clip->total) return Admission::Waiting;
+            voices.erase(victim);
+            ++stats.stolen;
+        }
+        voices.push_back(std::move(request));
+        return Admission::Started;
+    }
+
+    template<class Action>
+    void ForEachVoice(Action action) {
+        for (auto& voice : voices) action(voice);
+        for (auto& voice : waiting) action(voice);
+        for (auto& tail : tails) action(tail);
+    }
+
     void Collect() {
-        voices.erase(std::remove_if(voices.begin(), voices.end(), [](const auto& v) { return v.done; }), voices.end());
+        tails.erase(std::remove_if(tails.begin(), tails.end(), [](const auto& v) { return !v.delay; }), tails.end());
+        for (auto& voice : voices) {
+            if (!voice.done || !voice.delay) continue;
+            voice.clip.reset();
+            if (tails.size() == VoiceLimit) tails.erase(tails.begin());
+            tails.push_back(std::move(voice));
+        }
+        for (auto* list : {&voices, &waiting})
+            list->erase(std::remove_if(list->begin(), list->end(), [](const auto& v) { return v.done; }), list->end());
         clips.erase(std::remove_if(clips.begin(), clips.end(), [](const auto& clip) {
             if (clip.use_count() > 1) return false;
             clip->cancelled.store(true);
@@ -223,21 +299,26 @@ struct AudioEngine::Impl {
         }
         for (auto& v : voices) {
             auto& clip = *v.clip;
-            if (clip.failed) v.done = true;
+            if (clip.failed) v.Stop();
             if (clip.streaming && clip.total && !clip.loading && clip.staged.empty() &&
                 (clip.loop || v.played + clip.samples.size() - v.index < clip.total))
                 clip.Request(jobs);
         }
         Collect();
+        if (waiting.empty()) return;
+        // Re-evaluate the priority against the current voices, including any that ended during I/O.
+        for (auto& request : waiting) request.done = TryStart(request) != Admission::Waiting;
+        Collect();
     }
 
-    void MixVoice(VoiceState& voice, std::array<Frame, AudioOutput::Frames>& bus) {
-        auto& clip = *voice.clip;
-        if (!clip.total) return;
+    bool MixVoice(VoiceState& voice, std::array<Frame, AudioOutput::Frames>& bus) {
+        const bool playingClip = !voice.done && voice.clip && voice.clip->total;
+        if (!playingClip && !voice.delay) return false;
         const auto& source = voice.source;
         float gain = source.gain * (source.bus == AudioBus::Ambience ? ambience : sfx);
         Frame target{gain, gain};
         bool blocked = false;
+        bool inRange = true;
         if (source.spatial) {
             float squared = 0, side = 0;
             for (size_t i = 0; i < 3; ++i) {
@@ -246,40 +327,71 @@ struct AudioEngine::Impl {
                 side += delta * right[i];
             }
             const float distance = std::sqrt(squared);
-            const float pan = std::clamp(side / std::max(1.f, distance), -1.f, 1.f);
-            blocked = occlusion && obstacle && Intersects(listener, voice.position, center, half);
-            if (blocked) ++stats.blocked;
-            gain *= (blocked ? .3f : 1.f) / (1.f + .12f * distance);
+            const float attenuation = source.DistanceGain(distance);
+            inRange = attenuation > 0;
+            const float pan = std::clamp(side / std::max(1e-6f, distance), -1.f, 1.f);
+            blocked = inRange && occlusion && obstacle && Intersects(listener, voice.position, center, half);
+            if (blocked && playingClip) ++stats.blocked;
+            gain *= attenuation * (blocked ? .3f : 1.f);
             target = {gain * std::sqrt(1 - pan), gain * std::sqrt(1 + pan)};
         }
+        const bool effects = source.bus == AudioBus::Sfx;
+        if (!inRange) {
+            // Advance playback while muted. No smoothing, filter or old echo may leak past the boundary.
+            voice.gain = voice.filter = voice.low = {};
+            voice.delay.reset();
+            if (!playingClip) return false;
+        } else if (effects && echo && !voice.delay) {
+            voice.delay = std::make_unique<EchoLine>();
+        }
         for (auto& frame : bus) {
-            if (voice.index == clip.samples.size()) {
-                if (!source.loop && voice.played == clip.total) {
-                    voice.done = true;
-                    break;
-                }
-                if (source.streaming) {
-                    if (clip.loading || clip.staged.empty()) {
-                        ++stats.underruns;
-                        break;
+            Frame sample{};
+            if (playingClip && !voice.done) {
+                auto& clip = *voice.clip;
+                if (voice.index == clip.samples.size()) {
+                    if (source.streaming) {
+                        if (clip.loading || clip.staged.empty()) {
+                            ++stats.underruns;
+                            break;
+                        }
+                        clip.samples.swap(clip.staged);
+                        clip.staged.clear();
                     }
-                    clip.samples.swap(clip.staged);
-                    clip.staged.clear();
+                    voice.index = 0;
                 }
-                voice.index = 0;
+                sample = clip.samples[voice.index++];
+                ++voice.played;
+                if (!source.loop && voice.played == clip.total) voice.done = true;
             }
-            const auto& sample = clip.samples[voice.index++];
-            ++voice.played;
+            if (!inRange) continue;
             const float mono = (sample[0] + sample[1]) * .5f;
+            if (voice.delay) voice.delay->wet += (1.f - voice.delay->wet) * .002f;
             for (size_t c = 0; c < 2; ++c) {
                 const float delta = target[c] - voice.gain[c];
                 voice.gain[c] = std::abs(delta) < .00001f ? target[c] : voice.gain[c] + delta * .008f;
                 const float input = source.spatial ? mono : sample[c];
                 voice.filter[c] += (input - voice.filter[c]) * (blocked ? .09f : 1.f);
-                frame[c] += voice.filter[c] * voice.gain[c];
+                float filtered = voice.filter[c];
+                if (effects) {
+                    voice.low[c] += (filtered - voice.low[c]) * .12f;
+                    if (lowPass) filtered = voice.low[c];
+                }
+                if (voice.delay) {
+                    auto& tail = voice.delay->samples[voice.delay->index][c];
+                    const float dry = filtered;
+                    filtered += tail * voice.delay->wet;
+                    tail = dry * .35f + tail * .28f;
+                }
+                frame[c] += filtered * voice.gain[c];
             }
+            if (voice.delay) voice.delay->index = (voice.delay->index + 1) % voice.delay->samples.size();
         }
-        if (!source.loop && voice.played == clip.total) voice.done = true;
+        if (voice.delay) {
+            if (playingClip) voice.delay->remaining = voice.delay->samples.size() * 8;
+            else voice.delay->remaining -= std::min(voice.delay->remaining, AudioOutput::Frames);
+            if (!voice.delay->remaining) voice.delay.reset();
+        }
+        return playingClip && gain > 0;
     }
 
     AudioOutput::Block Mix() {
@@ -288,33 +400,24 @@ struct AudioEngine::Impl {
         stats.blocked = 0;
         bool important = false;
         for (auto& v : voices) {
-            if (v.done) continue;
             const bool sfxBus = v.source.bus == AudioBus::Sfx;
-            MixVoice(v, sfxBus ? effects : background);
-            important |= sfxBus && v.source.priority >= 2 && v.played && sfx > 0;
+            const bool audible = MixVoice(v, sfxBus ? effects : background);
+            important |= audible && sfxBus && v.source.priority >= 2;
         }
+        for (auto& tail : tails) MixVoice(tail, effects);
         AudioOutput::Block block{};
         stats.peak = 0;
-        if (echo && !voices.empty()) tailFrames = delay.size() * 8;
-        else tailFrames -= std::min(tailFrames, AudioOutput::Frames);
         const float duckTarget = duck && important ? .32f : 1.f;
         for (size_t i = 0; i < AudioOutput::Frames; ++i) {
             const float delta = duckTarget - stats.duckGain;
             stats.duckGain = std::abs(delta) < .00001f ? duckTarget :
                 stats.duckGain + delta * (delta < 0 ? .002f : .00009f);
-            wet += ((echo ? 1.f : 0.f) - wet) * .002f;
-            auto& tail = delay[delayIndex];
             for (size_t c = 0; c < 2; ++c) {
-                const float dry = effects[i][c];
-                low[c] += (dry - low[c]) * .12f;
-                const float filtered = lowPass ? low[c] : dry;
-                const float value = background[i][c] * stats.duckGain + filtered + tail[c] * wet;
-                tail[c] = echo ? filtered * .35f + tail[c] * .28f : 0.f;
+                const float value = background[i][c] * stats.duckGain + effects[i][c];
                 const float limited = std::clamp(value, -1.f, 1.f);
                 stats.peak = std::max(stats.peak, std::abs(limited));
                 block[2 * i + c] = static_cast<int16_t>(limited * 32767);
             }
-            delayIndex = (delayIndex + 1) % delay.size();
         }
         return block;
     }
@@ -346,76 +449,47 @@ AudioEngine::Voice AudioEngine::Play(Entity owner, const AudioSource& source, Au
         return 0;
     }
     if (!owner || source.path.empty() || source.path.find('\0') != std::string::npos ||
-        !Finite(position) || !(source.gain >= 0 && source.gain <= 1) || source.priority < 0 || source.priority > 3 ||
+        !Finite(position) || !source.ValidRadius() || !(source.gain >= 0 && source.gain <= 1) ||
+        source.priority < 0 || source.priority > 3 ||
         (source.bus != AudioBus::Ambience && source.bus != AudioBus::Sfx)) {
         m->error = "Invalid audio source";
         return 0;
     }
     m->Collect();
-    auto victim = m->voices.end();
-    if (m->voices.size() >= VoiceLimit) {
-        victim = std::min_element(m->voices.begin(), m->voices.end(),
-            [](const auto& a, const auto& b) { return a.source.priority < b.source.priority; });
-        if (victim->source.priority >= source.priority) {
-            ++m->stats.rejected;
-            return 0;
-        }
-    }
-    std::shared_ptr<Clip> clip;
-    if (!source.streaming) {
-        for (const auto& existing : m->clips) {
-            if (!existing->streaming && !existing->cancelled.load() && existing->path == source.path) {
-                clip = existing;
-                break;
-            }
-        }
-    }
-    if (!clip) {
-        // Bound cancelled reads too when the player rapidly restarts a scene.
-        if (m->clips.size() >= 2 * VoiceLimit) {
-            ++m->stats.rejected;
-            m->error = "Audio loading queue full";
-            return 0;
-        }
-        clip = std::make_shared<Clip>();
-        clip->path = source.path;
-        clip->streaming = source.streaming;
-        clip->loop = source.loop;
-        m->clips.push_back(clip);
-        clip->Request(m->jobs);
-        if (clip->failed) {
-            m->error = clip->path + ": " + clip->error;
-            m->clips.pop_back();
-            return 0;
-        }
-    }
-    if (victim != m->voices.end()) {
-        m->voices.erase(victim);
-        ++m->stats.stolen;
-    }
     const Voice id = m->next++;
-    m->voices.push_back({id, owner, source, position, clip});
+    VoiceState request{id, owner, source, position};
+    auto admission = m->TryStart(request);
+    if (admission == Impl::Admission::Waiting && m->waiting.size() >= VoiceLimit) {
+        const auto victim = LowestPriority(m->waiting);
+        ++m->stats.rejected;
+        if (victim->source.priority >= source.priority) {
+            m->error = "Audio loading queue full";
+            admission = Impl::Admission::Rejected;
+        } else {
+            m->waiting.erase(victim);
+        }
+    }
+    if (admission == Impl::Admission::Waiting) m->waiting.push_back(std::move(request));
+    if (admission == Impl::Admission::Rejected) request.clip.reset();
     m->Collect();
-    return id;
+    return admission == Impl::Admission::Rejected ? 0 : id;
 }
 
 void AudioEngine::Stop(Voice voice) {
-    for (auto& v : m->voices) if (v.id == voice) v.done = true;
+    m->ForEachVoice([voice](auto& v) { if (v.id == voice) v.Stop(); });
     m->Collect();
 }
 
 void AudioEngine::StopOwner(Entity owner) {
-    for (auto& v : m->voices) if (v.owner == owner) v.done = true;
+    m->ForEachVoice([owner](auto& v) { if (v.owner == owner) v.Stop(); });
     m->Collect();
 }
 
 void AudioEngine::StopAll() {
     m->voices.clear();
-    m->delay.fill({});
-    m->tailFrames = 0;
+    m->waiting.clear();
+    m->tails.clear();
     m->submitted = false;
-    m->low = {};
-    m->wet = 0;
     m->stats = {};
     m->error.clear();
     m->listener = {};
@@ -430,7 +504,7 @@ void AudioEngine::StopAll() {
 
 void AudioEngine::Move(Entity owner, AudioPoint position) {
     if (!Finite(position)) { m->error = "Invalid source position"; return; }
-    for (auto& v : m->voices) if (v.owner == owner) v.position = position;
+    m->ForEachVoice([owner, position](auto& v) { if (v.owner == owner) v.position = position; });
 }
 
 void AudioEngine::SetListener(AudioPoint position, AudioPoint right) {
@@ -468,8 +542,8 @@ float AudioEngine::Volume(AudioBus bus) const { return bus == AudioBus::Ambience
 void AudioEngine::SetEffects(bool lowPass, bool echo, bool ducking, bool occlusion) {
     m->lowPass = lowPass;
     if (!echo && m->echo) {
-        m->delay.fill({});
-        m->tailFrames = 0;
+        for (auto& voice : m->voices) voice.delay.reset();
+        m->tails.clear();
     }
     m->echo = echo;
     m->duck = ducking;
@@ -479,7 +553,7 @@ void AudioEngine::SetEffects(bool lowPass, bool echo, bool ducking, bool occlusi
 void AudioEngine::Update() {
     ZoneScopedN("Audio.Update");
     m->Pump();
-    if (!m->output || (m->voices.empty() && !m->tailFrames)) {
+    if (!m->output || (m->voices.empty() && m->tails.empty())) {
         m->submitted = false;
         return;
     }
@@ -507,5 +581,7 @@ bool AudioEngine::Ready() const { return bool(m->output); }
 const std::string& AudioEngine::Error() const { return m->error; }
 const AudioStats& AudioEngine::Stats() const { return m->stats; }
 bool AudioEngine::Playing(Voice id) const {
-    return std::any_of(m->voices.begin(), m->voices.end(), [id](const auto& v) { return v.id == id; });
+    const auto matches = [id](const auto& v) { return v.id == id; };
+    return std::any_of(m->voices.begin(), m->voices.end(), matches) ||
+        std::any_of(m->waiting.begin(), m->waiting.end(), matches);
 }

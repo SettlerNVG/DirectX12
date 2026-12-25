@@ -7,6 +7,11 @@
 #include "Material.h"
 #include "../Components/MeshRenderer.h"
 
+struct MaterialTextures {
+    std::shared_ptr<GpuAsset> albedo;
+    std::array<std::shared_ptr<GpuAsset>, SurfaceMapCount> maps;
+};
+
 // Интерфейс адаптера рендеринга (расширенный для ECS)
 class RenderAdapter {
 public:
@@ -28,7 +33,8 @@ public:
     virtual void SetColor(float r, float g, float b, float a) = 0;
     virtual Matrix4 GetViewProjection() const = 0;
     virtual const std::string& BindMaterial(const PreparedObject& object, const Material& material,
-        const std::shared_ptr<GpuAsset>& texture) = 0;
+        const MaterialTextures& textures, float layerOpacity = 1.0f) = 0;
+    virtual bool HasSurfaceInputs(const PipelineKey& key) = 0;
     virtual const std::vector<ShaderParameter>& Parameters(const PipelineKey& key) = 0;
     virtual void BeginParallelDraws() {}
     virtual void EndParallelDraws(JobSystem&) {}

@@ -1,9 +1,11 @@
 #include "ResourceCatalog.h"
+#include "../Rendering/Material.h"
 #include "../Utils/Logger.h"
 
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <unordered_set>
 #include "../Profiling/Profiler.h"
 
@@ -58,26 +60,35 @@ void ResourceCatalog::RefreshSynchronous(const CancelCheck& cancelled) {
         m_projectRoot = ".";
     }
 
-    const std::vector<std::string> roots = {
-        m_projectRoot + "\\Assets",
-        m_projectRoot + "\\src\\AID5.1\\Assets",
-        m_projectRoot + "\\Textures",
-        m_projectRoot + "\\Shaders",
-        m_projectRoot + "\\Models",
-        m_projectRoot + "\\src\\Textures",
-        m_projectRoot + "\\src\\Chapter 11 Stenciling\\StencilDemo\\Models",
-        m_projectRoot + "\\src\\Chapter 17 Picking\\Picking\\Models",
-        m_projectRoot + "\\src\\Chapter 23 Character Animation\\SkinnedMesh\\Models",
-        m_projectRoot + "\\..\\Textures",
-        m_projectRoot + "\\..\\Chapter 11 Stenciling\\StencilDemo\\Models",
-        m_projectRoot + "\\..\\Chapter 17 Picking\\Picking\\Models",
-        m_projectRoot + "\\..\\Chapter 23 Character Animation\\SkinnedMesh\\Models"
+    const auto projectRoot = fs::absolute(fs::u8path(m_projectRoot)).lexically_normal();
+    const auto renderAssets = LocateRenderAssets(projectRoot);
+    std::vector<fs::path> roots = {
+        projectRoot / "Assets", renderAssets, projectRoot / "Textures",
+        projectRoot / "Shaders", projectRoot / "Models"
     };
+    if (!m_showcaseRoot.empty()) roots.emplace_back(fs::u8path(m_showcaseRoot));
 
-    if (!m_showcaseRoot.empty()) ScanDirectory(m_showcaseRoot, cancelled);
+    // The sample meshes live next to AID5.1, including when launched from bin/Release.
+    // Chapter 17 contains the same car and skull as Chapter 11.
+    for (auto parent = renderAssets.parent_path(); !parent.empty(); parent = parent.parent_path()) {
+        const auto source = parent / "src";
+        std::error_code ec;
+        if (fs::is_directory(source / "AID5.1", ec)) {
+            roots.push_back(source / "Textures");
+            auto models = source / "Chapter 11 Stenciling/StencilDemo/Models";
+            if (!fs::is_directory(models, ec)) models = source / "Chapter 17 Picking/Picking/Models";
+            roots.push_back(models);
+            roots.push_back(source / "Chapter 23 Character Animation/SkinnedMesh/Models");
+            break;
+        }
+        if (parent == parent.parent_path()) break;
+    }
+
+    std::unordered_set<fs::path> scanned;
     for (const auto& root : roots) {
         if (cancelled && cancelled()) return;
-        ScanDirectory(root, cancelled);
+        const auto directory = fs::absolute(root).lexically_normal();
+        if (scanned.insert(directory).second) ScanDirectory(directory.u8string(), cancelled);
     }
 
     std::sort(m_assets.begin(), m_assets.end(), [](const AssetInfo& a, const AssetInfo& b) {
@@ -131,6 +142,15 @@ void ResourceCatalog::ScanDirectory(const std::string& directory, const CancelCh
         if (type == AssetType::Other) {
             continue;
         }
+        if (extension == ".txt") {
+            std::ifstream input(path);
+            std::string vertices, triangles;
+            size_t vertexCount, triangleCount;
+            if (!(input >> vertices >> vertexCount >> triangles >> triangleCount) ||
+                vertices != "VertexCount:" || triangles != "TriangleCount:" || !vertexCount || !triangleCount) {
+                continue;
+            }
+        }
 
         uintmax_t size = entry.file_size(ec);
         if (ec) {
@@ -141,8 +161,13 @@ void ResourceCatalog::ScanDirectory(const std::string& directory, const CancelCh
         AssetInfo info;
         info.type = type;
         info.name = path.filename().u8string();
-        info.path = (type == AssetType::Material || type == AssetType::Texture)
-            ? fs::absolute(path).lexically_normal().u8string() : path.u8string();
+        if (extension == ".txt") {
+            info.name = path.stem().u8string();
+            if (!info.name.empty()) {
+                info.name.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(info.name.front())));
+            }
+        }
+        info.path = path.lexically_normal().u8string();
         info.sizeBytes = size;
 
         m_totalSizeBytes += size;
@@ -162,6 +187,9 @@ AssetType ResourceCatalog::ClassifyExtension(const std::string& extension) const
     }
     if (extension == ".mat") {
         return AssetType::Material;
+    }
+    if (extension == ".wav") {
+        return AssetType::Audio;
     }
     return AssetType::Other;
 }
