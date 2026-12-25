@@ -1,0 +1,8 @@
+{
+  "shader": "Glass.hlsl",
+  "tint": [0.2, 0.8, 1, 0.55],
+  "lighting": 0.5,
+  "blend": true,
+  "depthTest": true,
+  "depthWrite": false
+}

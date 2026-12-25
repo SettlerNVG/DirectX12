@@ -108,6 +108,7 @@
     <ClCompile Include="Resources\AssetLoader.cpp" />
     <ClCompile Include="Resources\ResourceManager.cpp" />
     <ClCompile Include="Resources\SceneLoader.cpp" />
+    <ClCompile Include="Rendering\Material.cpp" />
     <ClCompile Include="Rendering\RenderPreparation.cpp" />
     <ClCompile Include="Profiling\Benchmark.cpp" />
     <ClCompile Include="ThirdParty\tracy\public\TracyClient.cpp" />
@@ -147,6 +148,9 @@
     <ClInclude Include="Resources\AssetData.h" />
     <ClInclude Include="Resources\ResourceManager.h" />
     <ClInclude Include="Resources\SceneLoader.h" />
+    <ClInclude Include="Rendering\Material.h" />
+    <ClInclude Include="Rendering\MaterialJson.h" />
+    <ClInclude Include="Rendering\SurfaceShader.h" />
     <ClInclude Include="Rendering\RenderPreparation.h" />
     <ClInclude Include="Profiling\Profiler.h" />
     <ClInclude Include="Profiling\Benchmark.h" />
@@ -178,11 +182,13 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
-  <Target Name="DeployScripting" AfterTargets="Build">
+  <Target Name="DeployRuntimeAssets" AfterTargets="Build">
     <Exec Command="tar.exe -xf &quot;$(ProjectDir)ThirdParty\python311\python-3.11.9-embed-amd64.zip&quot; -C &quot;$(TargetDir).&quot;" />
     <ItemGroup>
       <ScriptingAsset Include="$(ProjectDir)ScriptAssets\**\*.*" />
+      <RenderAsset Include="$(ProjectDir)Assets\**\*.*" />
     </ItemGroup>
     <Copy SourceFiles="@(ScriptingAsset)" DestinationFiles="@(ScriptingAsset->'$(TargetDir)ScriptAssets\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(RenderAsset)" DestinationFiles="@(RenderAsset->'$(TargetDir)Assets\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 </Project>

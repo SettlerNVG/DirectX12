@@ -51,6 +51,12 @@ bool EditorState::Initialize(HWND hwnd, RenderAdapter* renderer, JobSystem* jobs
     m_physicsSystem = std::make_unique<PhysicsSystem>();
     m_renderSystem = std::make_unique<RenderSystem>(renderer, jobs, resources);
     m_renderSystem->SetParallel(!options.baseline && !options.serialRenderPreparation);
+    // Keep the original workload for the Lab 1 comparison.
+    if (!options.benchmarkOutput.empty() && !options.materialBenchmark) {
+        m_renderSystem->culling = false;
+        m_renderSystem->instancing = false;
+        m_renderSystem->parallelRecording = false;
+    }
     m_cameraSystem = std::make_unique<CameraSystem>(renderer, hwnd);
     m_inputManager = &InputManager::GetInstance(); // Singleton
     
@@ -125,7 +131,7 @@ void EditorState::Update(float deltaTime) {
     // Обновляем ввод
     m_inputManager->Update();
     ResourceCatalog::GetInstance().Pump();
-    if (m_options.entities && !m_demoQueued && m_frame >= m_options.loadFrame) {
+    if (!m_options.materialBenchmark && m_options.entities && !m_demoQueued && m_frame >= m_options.loadFrame) {
         ZoneScopedN("Benchmark.RequestResourceBatch");
         QueueDemoResources();
     }
@@ -133,6 +139,7 @@ void EditorState::Update(float deltaTime) {
     
     // Обновляем редактор
     if (m_scripts) m_scripts->PumpReload(*m_world);
+    if (m_options.benchmarkOutput.empty()) m_renderSystem->PollMaterials();
     m_editorGUI->Update(m_world.get(), deltaTime);
     UpdateCameraAspectFromViewport();
     
@@ -349,6 +356,9 @@ void EditorState::CreateBenchmarkScene(size_t count) {
     m_world->AddComponent(m_editorCameraEntity, camera); m_world->AddComponent(m_editorCameraEntity, Tag("Benchmark Camera"));
     const size_t side = static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(count))));
     Entity parent = NULL_ENTITY;
+    const auto materials = m_options.materialBenchmark ? LocateRenderAssets() / "Materials" : std::filesystem::path{};
+    const auto checker = (materials / "Checker.mat").u8string();
+    const auto amber = (materials / "Amber.mat").u8string();
     for (size_t i = 0; i < count; ++i) {
         const Entity entity = m_world->CreateEntity();
         Transform transform;
@@ -361,7 +371,12 @@ void EditorState::CreateBenchmarkScene(size_t count) {
             transform.position = {1.2f * static_cast<float>(i % 16), 0.1f * float(i % 3), 0};
         }
         m_world->AddComponent(entity, transform);
-        m_world->AddComponent(entity, MeshRenderer(PrimitiveType::Cube, {0.3f + 0.05f * float(i % 9), 0.55f, 0.8f, 1}));
+        MeshRenderer mesh(PrimitiveType::Cube, {0.3f + 0.05f * float(i % 9), 0.55f, 0.8f, 1});
+        if (m_options.materialBenchmark) {
+            mesh.materialAssetPath = i % 2 ? checker : amber;
+            mesh.color = {1, 1, 1, 1};
+        }
+        m_world->AddComponent(entity, mesh);
         m_world->AddComponent(entity, Tag("Benchmark " + std::to_string(i)));
     }
     m_editorGUI->ClearEditHistory();

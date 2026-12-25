@@ -1,4 +1,5 @@
 #include "Core/Application.h"
+#include "Rendering/D3D12Adapter.h"
 #include "Utils/Logger.h"
 #include <Windows.h>
 #include <shellapi.h>
@@ -35,10 +36,16 @@ int WINAPI WinMain(
         LocalFree(wideArgs);
         automated = std::find(args.begin(), args.end(), "--benchmark-output") != args.end()
             || std::find(args.begin(), args.end(), "--quit-frame") != args.end();
-        Application app(RuntimeOptions::Parse(args));
-        if (!app.Initialize(hInstance, 1600, 900)) throw std::runtime_error("Failed to initialize application; see engine.log");
-        app.Run();
-        app.Shutdown();
+        if (args.size() == 1 && args.front() == "--render-test") {
+            automated = true;
+            D3D12Adapter::RunRenderTest();
+            LOG_INFO("Offscreen render test passed");
+        } else {
+            Application app(RuntimeOptions::Parse(args));
+            if (!app.Initialize(hInstance, 1600, 900)) throw std::runtime_error("Failed to initialize application; see engine.log");
+            app.Run();
+            app.Shutdown();
+        }
     } catch (const std::exception& e) {
         LOG_ERROR(e.what());
         if (!automated) MessageBoxA(nullptr, e.what(), "AID5.1 error", MB_OK | MB_ICONERROR);

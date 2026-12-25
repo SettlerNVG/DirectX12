@@ -1,0 +1,10 @@
+{
+  "shader": "builtin",
+  "albedo": "../Textures/lab3-checkboard.dds",
+  "tint": [1, 1, 1, 1],
+  "lighting": 1,
+  "uvScale": 2,
+  "blend": false,
+  "depthTest": true,
+  "depthWrite": true
+}

@@ -20,6 +20,25 @@ Matrix4 LocalMatrix(const RenderSnapshot& object) {
     return result;
 }
 }
+bool OutsideFrustum(const Matrix4& wvp, const std::array<float, 3>& minimum, const std::array<float, 3>& maximum) {
+    // Row vectors, D3D clip volume: -w <= x,y <= w and 0 <= z <= w.
+    for (int plane = 0; plane < 6; ++plane) {
+        const int axis = plane / 2;
+        const float sign = plane % 2 ? -1.f : 1.f;
+        const float w = plane == 4 ? 0.f : 1.f;
+        float support = sign * wvp[12 + axis] + w * wvp[15];
+        float magnitude = std::abs(support);
+        for (int row = 0; row < 3; ++row) {
+            const float coefficient = sign * wvp[4 * row + axis] + w * wvp[4 * row + 3];
+            const float term = coefficient * (coefficient >= 0 ? maximum[row] : minimum[row]);
+            support += term;
+            magnitude += std::abs(term);
+        }
+        if (support < -1e-5f * (1 + magnitude)) return true;
+    }
+    return false;
+}
+
 Matrix4 IdentityMatrix() { return {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; }
 Matrix4 MultiplyMatrix(const Matrix4& left, const Matrix4& right) {
     Matrix4 result{};
